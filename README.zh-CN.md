@@ -1,5 +1,7 @@
 # skbProfiTracker
 
+<img src="docs/skbprofitracker-icon.png" alt="skbProfiTracker 模组图标" width="128">
+
 [English](README.md) · **简体中文**
 
 适用于 **Minecraft 26.2** 的 Hypixel SkyBlock 客户端 Fabric Mod，记录挖矿和 Slayer（含 Rift）的掉落、实际成本与活跃时间。

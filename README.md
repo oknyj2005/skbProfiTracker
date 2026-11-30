@@ -1,5 +1,7 @@
 # skbProfiTracker
 
+<img src="docs/skbprofitracker-icon.png" alt="skbProfiTracker mod icon" width="128">
+
 **English** · [简体中文](README.zh-CN.md)
 
 A client-side Fabric mod for Hypixel SkyBlock on **Minecraft 26.2**. Track drops, explicit costs, and active time while mining or doing Slayer, including the Rift.
