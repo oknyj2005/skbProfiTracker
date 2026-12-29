@@ -1,6 +1,10 @@
 package com.skbprofitracker.items
 
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.utils.CommonUtils
+import com.skbprofitracker.utils.ItemUtils
 import com.skbprofitracker.utils.data.PersistentDataManager
+import net.minecraft.world.item.ItemStack
 
 /**
  * Remembers the rarity colour of every item key the player has ever picked up.
@@ -14,18 +18,21 @@ object ItemColors {
     internal var revision = 0L
         private set
 
-    fun remember(key: String, prefix: String?) {
-        if (prefix.isNullOrBlank()) return
-
-        val colors = PersistentDataManager.skbprofitrackerData.itemColors
-        if (colors.put(key, prefix) != prefix) {
+    fun learn(entry: ItemTable.Entry, stack: ItemStack) {
+        if (entry.color != null) return
+        val scope = TrackingEnvironment.captureScope ?: return
+        val colors = PersistentDataManager.activeData?.itemColors ?: return
+        if (colors.containsKey(entry.key)) return
+        CommonUtils.runWithCatching("Failed to learn item color for ${entry.key}") {
+            val prefix = ItemUtils.getRarityPrefix(stack) ?: return@runWithCatching
+            colors[entry.key] = prefix
             revision++
-            PersistentDataManager.saveSkbDataToFileAsync()
+            PersistentDataManager.markDirty(scope.env)
         }
     }
 
     fun get(key: String): String =
         ItemTable.getByKey(key)?.color
-            ?: PersistentDataManager.skbprofitrackerData.itemColors[key]
+            ?: PersistentDataManager.itemColor(key)
             ?: DEFAULT
 }

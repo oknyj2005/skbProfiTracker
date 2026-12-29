@@ -1,6 +1,7 @@
 package com.skbprofitracker.items
 
 import com.google.gson.JsonParser
+import com.google.gson.JsonObject
 import com.skbprofitracker.SkbMod
 import com.skbprofitracker.utils.ItemUtils
 
@@ -29,10 +30,14 @@ object ItemTable {
     private var byName: Map<String, Entry> = emptyMap()
     private var byKey: Map<String, Entry> = emptyMap()
     private var byBaseName: Map<String, Set<String>> = emptyMap()
+    private val recipes = HashMap<String, Pair<String, Int>>()
     private val compactionParents = HashSet<String>()
+    internal var lootSources = LootSources(JsonObject())
+        private set
 
     /** `Enchanted Book (Smite VI)` also shows up in chat as `Enchanted Book (Smite 6)`. */
     private val BOOK_NAME = Regex("^(Enchanted Book \\(.+?) (I|II|III|IV|V|VI|VII|VIII|IX|X)\\)$")
+    private val BOOK_INNER_NAME = Regex("^Enchanted Book \\((.+)\\)$")
     private val ROMAN = listOf("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
 
     /** `[Lvl 1] Ghoul (LEGENDARY)` -> `Ghoul`, the name chat uses when the pet is traded. */
@@ -52,6 +57,7 @@ object ItemTable {
 
         val root = stream.use { JsonParser.parseReader(it.reader()).asJsonObject }
         val entries = root.getAsJsonArray("items") ?: return
+        lootSources = LootSources(root)
 
         val map = HashMap<String, Entry>(entries.size() * 2)
         for (element in entries) {
@@ -70,14 +76,18 @@ object ItemTable {
 
         byName = map
         byKey = map.values.associateBy { it.key }
-        byBaseName = map.values
-            .groupBy { baseName(it.name) }
-            .mapValues { (_, entries) -> entries.map { it.key }.toSet() }
+        byBaseName = map.entries
+            .groupBy { (alias, _) -> baseName(alias) }
+            .mapValues { (_, entries) -> entries.map { it.value.key }.toSet() }
         compactionParents.clear()
+        recipes.clear()
         for (entry in map.values) {
             if (entry.compactRatio <= 0) continue
             val parentName = entry.compactsFrom ?: continue
-            map[parentName]?.let { compactionParents.add(it.key) }
+            map[parentName]?.let {
+                compactionParents.add(it.key)
+                if (byKey[entry.key] === entry) recipes[entry.key] = it.key to entry.compactRatio
+            }
         }
         SkbMod.LOGGER.info("Loaded ${map.size} tracked items (${compactionParents.size} compaction parents)")
     }
@@ -90,15 +100,16 @@ object ItemTable {
     }
 
     private fun baseName(name: String): String =
-        PET_NAME.matchEntire(name)?.groupValues?.get(1) ?: name
+        PET_NAME.matchEntire(name)?.groupValues?.get(1)
+            ?: BOOK_INNER_NAME.matchEntire(name)?.groupValues?.get(1)
+            ?: name
 
     /**
      * Keys a chat name can refer to.
      *
      * Chat and inventory spell the same item differently: a traded pet is `Ghoul` in chat but
-     * `[Lvl 1] Ghoul (LEGENDARY)` in the inventory, and runes carry a glyph in front. Anything
-     * the table does not know returns an empty set, which is correct: unknown items are never
-     * scored, so they do not need to be fenced off either.
+     * `[Lvl 1] Ghoul (LEGENDARY)` in the inventory. Bazaar receipts use bare enchantment names,
+     * and runes carry a glyph in front. Untracked items return an empty set.
      */
     fun getChatKeys(rawName: String): Set<String> {
         val cleaned = rawName.replace(Regex("§."), "").trim()
@@ -122,6 +133,8 @@ object ItemTable {
     }
 
     /** True when [key] is the raw material of some compacted product. */
+    fun compactionRecipe(key: String) = recipes[key]
+
     fun isCompactionParent(key: String): Boolean = compactionParents.contains(key)
 
     fun isTracked(displayName: String): Boolean = byName.containsKey(displayName)

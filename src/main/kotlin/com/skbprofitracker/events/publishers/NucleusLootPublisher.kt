@@ -1,7 +1,9 @@
 package com.skbprofitracker.events.publishers
 
+import com.skbprofitracker.environment.TrackingScopeChanged
 import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.models.ChatEvent
+import com.skbprofitracker.events.models.WorldChangedEvent
 import com.skbprofitracker.tracker.ActivityBucket
 import com.skbprofitracker.tracker.CostLedger
 
@@ -16,10 +18,12 @@ object NucleusLootPublisher {
         slice = ActivityBucket.MINING_NUCLEUS,
         startPattern = Regex("\\s+CRYSTAL NUCLEUS LOOT BUNDLE.*"),
         skipName = { it.contains(" Powder") },
-        onStart = { CostLedger.onNucleusOpened() },
+        onStart = { _, _ -> CostLedger.onNucleusOpened() },
     )
 
     fun init() {
-        EventBus.subscribe(ChatEvent::class) { block.onChat(it.unformattedText) }
+        EventBus.subscribe(TrackingScopeChanged::class) { block.clear() }
+        EventBus.subscribeCapture(ChatEvent::class) { block.onChat(it.unformattedText) }
+        EventBus.subscribe(WorldChangedEvent::class) { block.onWorldChanged() }
     }
 }

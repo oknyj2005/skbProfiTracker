@@ -4,14 +4,6 @@ import com.mojang.blaze3d.platform.InputConstants
 import net.minecraft.client.input.InputWithModifiers
 
 object InputUtils {
-    fun unboundKey(): Int = InputConstants.UNKNOWN.getValue()
-
-    fun pauseKey(): Int = InputConstants.KEY_PAUSE
-
-    fun keyType(): InputConstants.Type {
-        return InputConstants.Type.KEYSYM
-    }
-
     fun hasControlDown(modifiers: Int): Boolean {
         return (modifiers and InputConstants.MOD_CONTROL) != 0
     }

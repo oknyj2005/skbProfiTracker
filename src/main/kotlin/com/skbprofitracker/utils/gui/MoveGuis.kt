@@ -1,10 +1,10 @@
 package com.skbprofitracker.utils.gui
 
 import com.skbprofitracker.SkbMod
-import com.skbprofitracker.events.EventBus
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
 import com.skbprofitracker.utils.RegisterUtils
 import com.skbprofitracker.utils.ChatUtils
-import com.skbprofitracker.utils.WorldUtils
 import com.skbprofitracker.utils.InputUtils
 import com.skbprofitracker.utils.setScreenCompat
 import com.skbprofitracker.utils.data.PersistentDataManager
@@ -17,7 +17,6 @@ import net.minecraft.client.input.KeyEvent
 import net.minecraft.client.input.MouseButtonEvent
 import net.minecraft.network.chat.Component
 import java.awt.Color
-import java.util.Date
 
 data class GuiMapping(
     val settingGetter: () -> Boolean,
@@ -37,14 +36,15 @@ object MoveGuis {
     }
 
     fun moveAllGuis() {
-        if (!WorldUtils.isInSkyblock()) {
-            ChatUtils.sendLocalChat("${RED}You must be on Hypixel Skyblock to use this command!", true)
+        val scope = TrackingEnvironment.refresh()
+        if (scope == null) {
+            ChatUtils.sendLocalChat("${RED}HUD editing requires a confirmed SkyBlock session.", true)
             return
         }
 
         val mc = SkbMod.mc
-        SkbMod.mc.schedule {
-            mc.setScreenCompat(MoveGuisScreen())
+        mc.schedule {
+            if (TrackingEnvironment.refresh() == scope) mc.setScreenCompat(MoveGuisScreen(scope))
         }
     }
 
@@ -63,13 +63,19 @@ object MoveGuis {
     }
 }
 
-class MoveGuisScreen : Screen(Component.literal("Skb Move Guis")) {
+class MoveGuisScreen(private val openedOn: TrackingScope) : Screen(Component.literal("Skb Move Guis")) {
     private val enabledGuis: List<GuiMapping> by lazy { MoveGuis.getEnabledGuis() }
     private var isDraggingGui: SkbGui? = null
     private var dragOffsetX = 0
     private var dragOffsetY = 0
     private var lastDraggedGui: SkbGui? = null
     private val color = Color(255, 255, 255, 255).rgb
+
+    private fun canEdit(): Boolean = TrackingEnvironment.refresh() == openedOn
+
+    override fun tick() {
+        if (!canEdit()) onClose()
+    }
     
     override fun extractRenderState(context: GuiGraphics, mouseX: Int, mouseY: Int, delta: Float) {
         val mc = minecraft ?: return
@@ -93,6 +99,7 @@ class MoveGuisScreen : Screen(Component.literal("Skb Move Guis")) {
     }
     
     override fun mouseClicked(mouseButtonEvent: MouseButtonEvent, doubled: Boolean): Boolean {
+        if (!canEdit()) return false
         if (!InputUtils.isLeftMouseButton(mouseButtonEvent.button())) return super.mouseClicked(mouseButtonEvent, doubled)
         val mc = minecraft ?: return super.mouseClicked(mouseButtonEvent, doubled)
         val textRenderer = mc.font
@@ -117,6 +124,7 @@ class MoveGuisScreen : Screen(Component.literal("Skb Move Guis")) {
     }
     
     override fun mouseDragged(mouseButtonEvent: MouseButtonEvent, deltaX: Double, deltaY: Double): Boolean {
+        if (!canEdit()) return false
         if (InputUtils.isLeftMouseButton(mouseButtonEvent.button()) && isDraggingGui != null) {
             if (minecraft == null) return super.mouseDragged(mouseButtonEvent, deltaX, deltaY)
 
@@ -129,6 +137,7 @@ class MoveGuisScreen : Screen(Component.literal("Skb Move Guis")) {
     }
     
     override fun mouseReleased(mouseButtonEvent: MouseButtonEvent): Boolean {
+        if (!canEdit()) return false
         if (InputUtils.isLeftMouseButton(mouseButtonEvent.button())) {
             if (isDraggingGui != null) {
                 saveGuiCoords(isDraggingGui!!)
@@ -139,21 +148,19 @@ class MoveGuisScreen : Screen(Component.literal("Skb Move Guis")) {
     }
     
     override fun onClose() {
-        enabledGuis.forEach { mapping ->
-            val gui = mapping.gui
-            saveGuiCoords(gui)
-        }
+        if (canEdit()) enabledGuis.forEach { saveGuiCoords(it.gui) }
+        else if (isDraggingGui != null) SkbGui.applyOverlayCoordsToAllGuis()
         super.onClose()
     }
     
     override fun keyPressed(keyEvent: KeyEvent): Boolean {
-        val mc = minecraft ?: return super.keyPressed(keyEvent)
         val keyCode = keyEvent.key()
         
         if (InputUtils.isEscapeKey(keyCode)) {
-            mc.setScreenCompat(null)
+            onClose()
             return true
         }
+        if (!canEdit()) return false
         
         if (lastDraggedGui != null) {
             val gui = lastDraggedGui!!
@@ -193,6 +200,7 @@ class MoveGuisScreen : Screen(Component.literal("Skb Move Guis")) {
     }
     
     override fun mouseScrolled(mouseX: Double, mouseY: Double, horizontalAmount: Double, verticalAmount: Double): Boolean {
+        if (!canEdit()) return false
         if (lastDraggedGui != null && verticalAmount != 0.0) {
             val delta = if (verticalAmount > 0) 0.1f else -0.1f
             changeScale(lastDraggedGui!!, delta)
@@ -229,7 +237,7 @@ class MoveGuisScreen : Screen(Component.literal("Skb Move Guis")) {
 
     private fun getSampleWidth(gui: SkbGui): Int {
         val mc = minecraft ?: return 0
-        val maxWidth = gui.getSampleLines().maxOfOrNull { mc.font.width(Component.literal(it)) } ?: 0
+        val maxWidth = gui.getSampleLines().maxOfOrNull { mc.font.width(it) } ?: 0
         return (maxWidth * gui.getScale()).toInt()
     }
 

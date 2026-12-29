@@ -1,19 +1,24 @@
 package com.skbprofitracker.tracker
 
 import com.skbprofitracker.SkbMod
+import com.skbprofitracker.capture.CombatActions
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
+import com.skbprofitracker.environment.TrackingScopeChanged
 import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.models.ClientTickEvent
+import com.skbprofitracker.events.models.InteractActionType
+import com.skbprofitracker.events.models.PlayerInteractEvent
 import com.skbprofitracker.events.models.WorldChangedEvent
 import com.skbprofitracker.events.publishers.FossilExcavation
 import com.skbprofitracker.items.ItemTable
 import com.skbprofitracker.price.PriceCache
 import com.skbprofitracker.utils.Debug
+import com.skbprofitracker.utils.ItemUtils
 import com.skbprofitracker.utils.TabListAndScoreboardUtils
 import com.skbprofitracker.utils.WorldUtils
 import com.skbprofitracker.utils.getScreenCompat
-import com.skbprofitracker.utils.data.BucketData
-import com.skbprofitracker.utils.data.PersistentDataManager
-import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents
+import net.minecraft.world.item.ProjectileWeaponItem
 
 enum class Activity {
     MINING,
@@ -31,10 +36,8 @@ enum class Activity {
  * Slayer quest started in a mining area stays in the mining bucket, which keeps the two
  * buckets from ever double counting the same drop.
  *
- * The region names come from the zone line of the scoreboard (`⏣ Graveyard`) rather than
- * the area line of the tab list, because a Slayer boss is tied to a zone, not a whole
- * island. The zone list is the one SkyHanni uses for its Slayer tracker, so an area that
- * works there works here too.
+ * Slayer regions use the scoreboard zone (`⏣ Graveyard`). Sven also uses the tab-list
+ * area to cover the Moonglade Marsh subzones and the expanded caves in The Park.
  *
  * Active seconds are driven by signals rather than wall clock, so standing in a lobby does
  * not inflate the denominator:
@@ -116,26 +119,9 @@ object ActivityBucket {
         "Stillgore Château",
     )
 
-    /**
-     * The zones a boss can actually be fought in, per slayer. SkyHanni's
-     * `checkTypeForCurrentArea` table.
-     *
-     * Matching a flat set of every slayer zone would keep a Revenant quest open while
-     * standing in the Crimson Isle wasteland, so the quest's boss decides which zones count.
-     */
-    private enum class SlayerType(val questName: String, val zones: Set<String>) {
-        REVENANT("Revenant Horror", setOf("Graveyard", "Revenant Cave", "Crypts")),
-        TARANTULA(
-            "Tarantula Broodfather",
-            setOf("Spider Mound", "Arachne's Burrow", "Arachne's Sanctuary", "Burning Desert"),
-        ),
-        SVEN("Sven Packmaster", setOf("Ruins", "Howling Cave", "Soul Cave", "Spirit Cave")),
-        VOIDGLOOM("Voidgloom Seraph", setOf("Void Sepulture", "Zealot Bruiser Hideout", "Dragon's Nest")),
-        INFERNO("Inferno Demonlord", setOf("Stronghold", "The Wasteland", "Smoldering Tomb")),
-        RIFTSTALKER("Riftstalker Bloodfiend", setOf("Stillgore Château", "Stillgore Chateau")),
-    }
-
-    private var pendingGlaciteTransfer: GlaciteTravel.Transfer? = null
+    private class PendingTransfer(val scope: TrackingScope, val transfer: GlaciteTravel.Transfer)
+    private var pendingGlaciteTransfer: PendingTransfer? = null
+    private var wasInHollows = false
 
     private val gate = CrystalHollowsGate(
         autoResumeSignals = AUTO_RESUME_SIGNALS,
@@ -152,17 +138,13 @@ object ActivityBucket {
             recordBucket(System.currentTimeMillis())
         }
 
-    /**
-     * Session-level toggle for plain mining inside Crystal Hollows.
-     * Always starts false on launch, world change, disconnect, or global pause.
-     */
-    var hollowsMiningActive: Boolean
-        get() = gate.hollowsMiningActive
-        set(value) {
-            gate.setHollowsMiningActive(value)
-            if (!value) lastAttackMs = 0L
-            recordBucket(System.currentTimeMillis())
-        }
+    val hollowsMiningActive: Boolean get() = gate.hollowsMiningActive
+
+    fun applyNucleusTimingPreference() {
+        if (TrackingEnvironment.captureScope == null || !isCrystalHollowsArea() || isPaused) return
+        gate.setHollowsMiningActive(BucketLedger.nucleusTiming)
+        recordBucket(System.currentTimeMillis())
+    }
 
     private const val TELEPORT_SQR = 64.0 * 64.0
     private var lastPosX = 0.0
@@ -186,14 +168,12 @@ object ActivityBucket {
     private var lastAttackMs = 0L
     private val lastSignalMs: Long get() = gate.lastSignalMs
 
-    internal data class PickupTarget(val activity: Activity, val slice: String?)
+    internal data class PickupTarget(val activity: Activity, val slice: String?, val scope: TrackingScope)
 
-    private data class BucketMark(val at: Long, val target: PickupTarget?)
 
     /** Hypixel batches sack changes for up to a minute, so credits are attributed to the
      * bucket that was running when the covered window started. */
-    private val bucketHistory = ArrayDeque<BucketMark>()
-    private const val HISTORY_MS = 120_000L
+    private val bucketHistory = PickupHistory<PickupTarget>()
     private var closedAtMs = 0L
     private var lastCountMs = 0L
     private var lastStateSignature = ""
@@ -214,6 +194,11 @@ object ActivityBucket {
     internal val slayerPickupSlice: String?
         get() = lastSlayerTypeName.takeIf { current == Activity.SLAYER }
 
+    internal val slayerConsumableSlice: String?
+        get() = slayerPickupSlice?.takeIf { slice ->
+            SlayerType.entries.any { it.questName == slice && it.matchesLocation(world, zone) }
+        }
+
     /** Every slayer type the mod knows about, so the chat menu can list them before any data exists. */
     val slayerTypeNames: List<String>
         get() = SlayerType.entries.map { it.questName }
@@ -225,12 +210,17 @@ object ActivityBucket {
         get() = MINING_TYPES
 
     fun init() {
-        EventBus.subscribe(ClientTickEvent::class, ::onTick)
+        EventBus.subscribeCapture(ClientTickEvent::class, ::onTick)
+        EventBus.subscribeCapture(PlayerInteractEvent::class, ::onWeaponUse)
         EventBus.subscribe(WorldChangedEvent::class) { onWorldChanged() }
-        ClientPlayConnectionEvents.DISCONNECT.register { _, _ ->
+        EventBus.subscribe(TrackingScopeChanged::class) {
             pendingGlaciteTransfer = null
             bucketHistory.clear()
             resetWorldState()
+            gate.setGlobalPaused(false)
+            lastCountMs = 0L
+            lastStateSignature = ""
+            LootLog.clear()
         }
     }
 
@@ -241,7 +231,7 @@ object ActivityBucket {
     }
 
     fun onMiningContact(position: Long) {
-        if (current != Activity.MINING || SkbMod.mc.getScreenCompat() != null) return
+        if (current != Activity.MINING || SkbMod.mc.getScreenCompat() != null || !TrackingEnvironment.checkCapture()) return
         val inHollows = isCrystalHollowsArea()
         if (inHollows && !hollowsMiningActive) return
         val now = System.currentTimeMillis()
@@ -251,12 +241,27 @@ object ActivityBucket {
         logStrongSignalOutcome(outcome, wasPaused, previousSignalMs, "mining", now)
     }
 
-    fun onAttack() {
+    fun onAttack() = onCombatAction("attack")
+
+    private fun onWeaponUse(event: PlayerInteractEvent) {
+        val block = event.actionType == InteractActionType.USE_BLOCK
+        if (current == null || (!block && event.actionType != InteractActionType.USE_ITEM)) return
+        val player = SkbMod.mc.player ?: return
+        val stack = if (event.isMainHand) player.mainHandItem else player.offhandItem
+        if (CombatActions.isWeaponUse(ItemUtils.readSkyblockItemData(stack)?.id, !block && stack.item is ProjectileWeaponItem)) {
+            onCombatAction("weapon use")
+        }
+    }
+
+    private fun onCombatAction(source: String) {
         if (SkbMod.mc.getScreenCompat() != null) return
         val activity = current ?: return
+        if (!TrackingEnvironment.checkCapture()) return
         val inHollows = isCrystalHollowsArea()
         if (activity == Activity.MINING && inHollows && !hollowsMiningActive) return
         val now = System.currentTimeMillis()
+        // A single use can try both hands in the same client tick.
+        if (source == "weapon use" && now - lastAttackMs in 0 until 50L) return
         lastAttackMs = now
         if (activity != Activity.MINING) {
             val wasPaused = isPaused
@@ -264,12 +269,12 @@ object ActivityBucket {
             val outcome = gate.onStrongSignal(
                 now = now,
                 graceMs = graceMs(activity),
-                source = "attack",
+                source = source,
                 isMining = false,
                 inCrystalHollows = inHollows,
                 slayerStarted = activity == Activity.SLAYER && slayerQuest != null,
             )
-            logStrongSignalOutcome(outcome, wasPaused, previousSignalMs, "attack", now)
+            logStrongSignalOutcome(outcome, wasPaused, previousSignalMs, source, now)
         }
     }
 
@@ -333,44 +338,36 @@ object ActivityBucket {
     }
 
     /** The bucket that was active at [whenMs], used to place delayed sack credits. */
-    internal fun pickupTargetAt(whenMs: Long): PickupTarget? {
-        var matched = false
-        var found: PickupTarget? = null
-        for (mark in bucketHistory) {
-            if (mark.at <= whenMs) {
-                matched = true
-                found = mark.target
-            } else {
-                break
-            }
+    internal fun pickupTargetAt(scope: TrackingScope, whenMs: Long): PickupTarget? =
+        pickupTargetForSettlement(scope, whenMs, allowClosing = false)
+
+    internal fun pickupTargetForSettlement(scope: TrackingScope, whenMs: Long, allowClosing: Boolean): PickupTarget? {
+        val allowed = if (allowClosing) TrackingEnvironment.canSettle(scope) else TrackingEnvironment.captureScope == scope
+        if (!allowed || whenMs < TrackingEnvironment.confirmedAt) return null
+        return bucketHistory.targetAt(scope, whenMs) {
+            if (allowClosing) null else currentPickupTarget(scope)
         }
-        return if (matched) found else currentPickupTarget()
     }
 
-    private fun currentPickupTarget(): PickupTarget? {
+    private fun currentPickupTarget(scope: TrackingScope): PickupTarget? {
         if (!isPickupAllowed()) return null
         val activity = current ?: return null
         val slice = if (activity == Activity.SLAYER) slayerPickupSlice else BucketLedger.liveType(activity)
-        return PickupTarget(activity, slice)
+        return PickupTarget(activity, slice, scope)
     }
 
     private fun recordBucket(now: Long) {
-        val target = currentPickupTarget()
-        val last = bucketHistory.lastOrNull()
-        if (last != null && last.target == target && now - last.at < 1_000L) return
-        bucketHistory.addLast(BucketMark(now, target))
-        while (bucketHistory.size > 1 && now - bucketHistory.first().at > HISTORY_MS) {
-            bucketHistory.removeFirst()
-        }
+        val scope = TrackingEnvironment.captureScope ?: return
+        bucketHistory.record(scope, currentPickupTarget(scope), now)
     }
 
     /** Whether ordinary loot/pickup/timing is allowed right now. */
     fun isPickupAllowed(): Boolean =
-        gate.isPickupAllowed(current == Activity.MINING, isCrystalHollowsArea())
+        TrackingEnvironment.captureScope != null && gate.isPickupAllowed(current == Activity.MINING, isCrystalHollowsArea())
 
     /** Whether mining chat loot blocks (Nucleus / Corpse) and their key costs may be booked. */
     fun canBookMiningSliceLoot(): Boolean =
-        gate.canBookMiningSliceLoot(current == Activity.MINING)
+        TrackingEnvironment.captureScope != null && gate.canBookMiningSliceLoot(current == Activity.MINING)
 
     /** Whether the HUD and status line should treat the active tracker as paused. */
     fun isMiningPausedInUi(): Boolean =
@@ -378,6 +375,7 @@ object ActivityBucket {
 
     /** Toggles Crystal Hollows mining when in CH, or global pause everywhere else. */
     fun togglePause(): Boolean {
+        if (TrackingEnvironment.refresh() == null) return false
         val inHollows = isCrystalHollowsArea()
         val started = gate.togglePause(inHollows)
         if (!started) {
@@ -390,6 +388,7 @@ object ActivityBucket {
 
     /** Idempotently starts/resumes tracking for `/skbprofit start` and `/skbprofit resume`. */
     fun startOrResume() {
+        if (TrackingEnvironment.refresh() == null) return
         gate.startOrResume(isCrystalHollowsArea())
         recordBucket(System.currentTimeMillis())
     }
@@ -399,6 +398,7 @@ object ActivityBucket {
         if (!isPickupAllowed()) null else current
 
     fun isCounting(now: Long = System.currentTimeMillis()): Boolean {
+        if (TrackingEnvironment.captureScope == null) return false
         val activity = current ?: return false
         return gate.isCounting(
             now = now,
@@ -422,9 +422,19 @@ object ActivityBucket {
 
         checkTeleport(now)
         refreshRegion(event.scoreboardLines)
+        val inHollows = isCrystalHollowsArea()
+        if (inHollows && !wasInHollows && BucketLedger.nucleusTiming && !isPaused) {
+            gate.setHollowsMiningActive(true)
+        }
+        wasInHollows = inHollows
         updateCurrent(now)
         resumeGlaciteTransfer(now)
         recordBucket(now)
+        if (!isPaused && current == Activity.SLAYER) {
+            val scope = TrackingEnvironment.captureScope
+            val slice = slayerConsumableSlice?.takeIf { it == slayerTypeName }
+            if (scope != null && slice != null) CostLedger.settleSlayerConsumables(scope, slice, now)
+        }
 
         // A boss fight is one continuous stretch of work even when no sword swing lands for a
         // while: dodging a phase, waiting out a damage window, or chasing the boss across the
@@ -432,8 +442,8 @@ object ActivityBucket {
         // while a boss is actually alive, so holding the window open here cannot keep a dead
         // session alive - and a boss that is ignored despawns or kills the player, which ends
         // the line on its own.
-        if (bossFight && !isPaused && current == Activity.SLAYER) {
-            gate.extendActiveSignal(now)
+        if (!isPaused && isTrackedBossFight(current)) {
+            gate.onBossFight(now)
         }
 
         val signature = "${current?.name}|${isCounting(now)}|$isPaused|$hollowsMiningActive"
@@ -441,7 +451,7 @@ object ActivityBucket {
             lastStateSignature = signature
             Debug.decision(
                 "[state] $signature world=$world zone=$zone signal=$lastSignalSource " +
-                    "elapsed=${current?.let { timingStorage(it).sessionElapsedSeconds } ?: 0}",
+                    "elapsed=${current?.let { BucketLedger.timingSeconds(it, timingSlice(it)) } ?: 0}",
             )
         }
 
@@ -453,30 +463,41 @@ object ActivityBucket {
 
     private fun onWorldChanged() {
         val now = System.currentTimeMillis()
+        val scope = TrackingEnvironment.scope
         val origin = GlaciteTravel.region(world)
-        if (origin != null && isGlaciteMiningActive(now)) {
-            pendingGlaciteTransfer = GlaciteTravel.Transfer(
+        if (scope != null && origin != null && isGlaciteMiningActive(now)) {
+            pendingGlaciteTransfer = PendingTransfer(scope, GlaciteTravel.Transfer(
                 origin,
                 now,
                 maxOf(lastCountMs, now - SECOND_MS),
                 lastSignalMs,
                 lastSignalSource,
                 MINING_GRACE_MS,
-            )
+            ))
         }
         resetWorldState()
     }
 
     private fun isGlaciteMiningActive(now: Long): Boolean =
-        current == Activity.MINING && isPickupAllowed() && hasActiveSignal(Activity.MINING, now) && !FossilExcavation.isOpen()
+        current == Activity.MINING && gate.isPickupAllowed(true, isCrystalHollowsArea()) &&
+            hasActiveSignal(Activity.MINING, now) && !FossilExcavation.isOpen()
+
+    internal fun onMiningReset(scope: TrackingScope) {
+        if (pendingGlaciteTransfer?.scope == scope) pendingGlaciteTransfer = null
+    }
 
     private fun resumeGlaciteTransfer(now: Long) {
-        val transfer = pendingGlaciteTransfer ?: return
+        val pending = pendingGlaciteTransfer ?: return
+        if (TrackingEnvironment.captureScope != pending.scope) {
+            pendingGlaciteTransfer = null
+            return
+        }
+        val transfer = pending.transfer
         if (isGlaciteMiningActive(now)) {
             pendingGlaciteTransfer = null
             return
         }
-        when (transfer.arrival(world, now)) {
+        when (transfer.arrival(world, zone, now)) {
             GlaciteTravel.Arrival.WAITING -> return
             GlaciteTravel.Arrival.CANCELLED -> {
                 pendingGlaciteTransfer = null
@@ -487,7 +508,7 @@ object ActivityBucket {
 
         pendingGlaciteTransfer = null
         val seconds = transfer.secondsToCredit(now)
-        BucketLedger.addElapsed(BucketLedger.sliceStorage(Activity.MINING, MINING_NORMAL), seconds)
+        BucketLedger.addElapsed(pending.scope, Activity.MINING, MINING_NORMAL, seconds, transfer.countedThroughMs)
         if (now - transfer.signalAtMs <= MINING_GRACE_MS) {
             gate.restoreMiningSignal(transfer.signalAtMs, transfer.signalSource)
             lastCountMs = transfer.countedThroughMs + seconds * SECOND_MS
@@ -505,6 +526,10 @@ object ActivityBucket {
         bossFight = false
         hasPos = false
         lastAttackMs = 0L
+        lastTreasureChestMs = 0L
+        lastFishingMs = 0L
+        bobberSinceMs = 0L
+        wasInHollows = false
         gate.onWorldReset()
     }
 
@@ -535,6 +560,11 @@ object ActivityBucket {
         return !trimmed.contains("COMPLETE", ignoreCase = true)
     }
 
+    fun isForgeArea(): Boolean = GlaciteTravel.isForgeArea(zone)
+
+    internal fun isInRift(): Boolean =
+        WorldUtils.getWorldName().orEmpty() in RIFT_WORLDS || WorldUtils.getZoneName().orEmpty() in RIFT_ZONES
+
     private fun resolveActivity(): Activity? {
         if (!WorldUtils.isInSkyblock()) return null
         if (world in RIFT_WORLDS || zone in RIFT_ZONES) return Activity.RIFT
@@ -543,8 +573,9 @@ object ActivityBucket {
         // standing there with a rod out would otherwise run two overlays over the same loot and
         // book every fish as slayer profit.
         if (isFishing()) return null
+        if (isForgeArea() || (pendingGlaciteTransfer != null && GlaciteTravel.isDwarvenZonePending(world, zone))) return null
         if (isMiningArea(world) || isMiningArea(zone)) return Activity.MINING
-        if (slayerQuest != null && zone in slayerQuest!!.zones) return Activity.SLAYER
+        if (slayerQuest?.matchesLocation(world, zone) == true) return Activity.SLAYER
         return null
     }
 
@@ -597,7 +628,7 @@ object ActivityBucket {
         // SkyHanni treats the "Slay the boss!" sidebar line as the start of a boss fight.
         // A boss only spawns after the player actually ground out the quest, so that line is
         // a strong enough signal to undo a manual pause.
-        if (isPaused && bossFight && resolved == Activity.SLAYER) {
+        if (isPaused && isTrackedBossFight(resolved)) {
             isPaused = false
         }
 
@@ -610,12 +641,15 @@ object ActivityBucket {
         }
 
         if (current == null) return
-        if (now - closedAtMs > TAIL_MS) {
+        if (isForgeArea() || now - closedAtMs > TAIL_MS) {
             current = null
             clearSignals()
         }
         // Else: inside the tail window, keep attributing to the closed bucket.
     }
+
+    private fun isTrackedBossFight(activity: Activity?): Boolean =
+        bossFight && (activity == Activity.SLAYER || (activity == Activity.RIFT && slayerQuest == SlayerType.RIFTSTALKER))
 
     private fun graceMs(activity: Activity): Long = when (activity) {
         Activity.MINING -> MINING_GRACE_MS
@@ -631,15 +665,12 @@ object ActivityBucket {
         val activity = current ?: return
         if (!isCounting(now)) return
 
-        BucketLedger.addElapsed(timingStorage(activity), 1L)
+        val scope = TrackingEnvironment.captureScope ?: return
+        BucketLedger.addElapsed(scope, activity, timingSlice(activity), 1L)
     }
 
     private fun timingSlice(activity: Activity): String? =
         BucketLedger.liveType(activity)
-
-    private fun timingStorage(activity: Activity): BucketData =
-        timingSlice(activity)?.let { BucketLedger.sliceStorage(activity, it) }
-            ?: PersistentDataManager.skbprofitrackerData.bucket(activity.bucketKey)
 
     /**
      * Human readable state, used by `/skbprofit debug` to explain why a bucket did or did
@@ -667,7 +698,7 @@ object ActivityBucket {
             )
             add(
                 "§8resolve§7=${resolveActivity()?.bucketKey ?: "-"} " +
-                    "§8zoneHit§7=${slayerQuest?.let { zone in it.zones } ?: false} " +
+                    "§8zoneHit§7=${slayerQuest?.matchesLocation(world, zone) ?: false} " +
                     "§8worldHit§7=${isMiningArea(world)} "
             )
             add("§8bazaar§7=${ageSeconds(PriceCache.lastBazaarUpdateMs)}s §8lbin§7=${ageSeconds(PriceCache.lastAuctionUpdateMs)}s §8items§7=${ItemTable.size}")

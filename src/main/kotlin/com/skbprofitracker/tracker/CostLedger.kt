@@ -1,11 +1,15 @@
 package com.skbprofitracker.tracker
 
-import com.skbprofitracker.features.overlays.base.TrackerViewMode
+import com.skbprofitracker.capture.SlayerConsumableCosts
 import com.skbprofitracker.items.ItemTable
 import com.skbprofitracker.price.PriceCache
 import com.skbprofitracker.price.PriceMode
 import com.skbprofitracker.utils.Debug
-import com.skbprofitracker.utils.data.PersistentDataManager
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
+import com.skbprofitracker.environment.TrackingScopeChanged
+import com.skbprofitracker.events.EventBus
+import com.skbprofitracker.utils.data.SkbData
 
 data class CostLine(
     val name: String,
@@ -29,24 +33,8 @@ data class CostView(
  * or loot events, and coin costs come from the purse watcher.
  */
 object CostLedger {
-    /**
-     * Items whose disappearance is a cost rather than a loss.
-     *
-     * Only things the tracked activities actually consume: the Slayer buff consumable and
-     * the keys/materials that open corpses and the Crystal Nucleus.
-     */
-    /** Keys that open a Frozen Corpse. */
-    /** When each key was last charged, used to swallow flickering inventory diffs. */
-    private val lastCostAt = mutableMapOf<String, Long>()
-
-    /**
-     * The gummy bear still uses inventory diffs, which can include both local placement
-     * prediction and the server's actual consumption.
-     */
-    private const val CONSUMABLE_DEDUPE_MS = 2_500L
-
-    /** Materials are handed over in a menu, where a double click is a real second hand-in. */
-    private const val MATERIAL_DEDUPE_MS = 1_000L
+    private const val GUMMY_BEAR = "REHEATED_GUMMY_POLAR_BEAR"
+    private val slayerConsumables = SlayerConsumableCosts()
 
     private val CORPSE_COST_KEYS = setOf(
         "UMBER_KEY",
@@ -92,107 +80,83 @@ object CostLedger {
         "GOBLIN_EGG_GREEN", "GOBLIN_EGG_BLUE", "GOBLIN_EGG_RED", "GOBLIN_EGG_YELLOW",
     )
 
-    private val COST_KEYS =
-        CORPSE_COST_KEYS + NUCLEUS_COST_KEYS + MINING_CONSUMABLES.keys + "REHEATED_GUMMY_POLAR_BEAR"
+    private val COST_ONLY_KEYS = CORPSE_COST_KEYS + MINING_CONSUMABLES.keys + GUMMY_BEAR
 
     /**
      * Items that only ever leave the inventory as a payment. They are counted as costs, never as
      * loot: keys come from corpse loot blocks, not from mining, so a generic credit for one means
      * the player shuffled a stack into a sack and the sack message looked like a drop.
      */
-    fun isCostOnly(key: String): Boolean = key in COST_KEYS
+    fun isCostOnly(key: String): Boolean = key in COST_ONLY_KEYS
 
     /**
      * Nucleus materials are handed to the altar well before the bundle opens, and the player may
      * also spend them on other things. Nothing is booked when they leave the inventory: the
      * amounts are parked here and charged as one line when the bundle is actually claimed.
      */
-    private data class ParkedMaterial(val amount: Long, val atMs: Long)
+    private class ParkedMaterial(val amount: Int, val atMs: Long, val scope: TrackingScope)
 
-    private val pendingNucleus = mutableMapOf<String, ParkedMaterial>()
+    private val pendingNucleus = mutableMapOf<String, MutableList<ParkedMaterial>>()
     private const val NUCLEUS_PARK_MS = 10 * 60_000L
 
-    fun pendingNucleusCosts(): Map<String, Long> = pendingNucleus.mapValues { it.value.amount }
+    fun init() {
+        EventBus.subscribe(TrackingScopeChanged::class) {
+            slayerConsumables.clear()
+            pendingNucleus.clear()
+        }
+    }
+
+    fun pendingNucleusCosts(): Map<String, Long> = pendingNucleus.mapValues { (_, parts) -> parts.sumOf { it.amount.toLong() } }
 
     fun onNucleusOpened() {
+        val scope = TrackingEnvironment.captureScope ?: return
         if (pendingNucleus.isEmpty()) {
             if (Debug.enabled) Debug.log("[cost] nucleus bundle opened with no pending materials")
             return
         }
         if (!ActivityBucket.canBookMiningSliceLoot()) return
-        val bucket = BucketLedger.sliceStorage(Activity.MINING, ActivityBucket.MINING_NUCLEUS)
         val now = System.currentTimeMillis()
-        for ((key, parked) in pendingNucleus) {
-            if (now - parked.atMs > NUCLEUS_PARK_MS) {
-                if (Debug.enabled) Debug.log("[cost] nucleus dropped stale $key x${parked.amount}")
-                continue
-            }
-            bucket.sessionCosts.merge(key, parked.amount, Long::plus)
-            bucket.totalCosts.merge(key, parked.amount, Long::plus)
-            if (Debug.enabled) Debug.log("[cost] nucleus charged $key x${parked.amount}")
-        }
+        val due = pendingNucleus.toMap()
         pendingNucleus.clear()
-        BucketLedger.saveContentChange()
+        for ((key, parts) in due) for (part in parts) {
+            if (part.scope == scope && now - part.atMs <= NUCLEUS_PARK_MS)
+                BucketLedger.recordItemCost(scope, Activity.MINING, ActivityBucket.MINING_NUCLEUS, key, part.amount, part.atMs)
+        }
     }
 
-    fun isMiningConsumable(key: String): Boolean = key in MINING_CONSUMABLES
+    fun isTrackedConsumable(key: String): Boolean = key == GUMMY_BEAR || key in MINING_CONSUMABLES
 
-    /** True when the key is something this ledger would ever charge. */
-    fun isCostKey(key: String): Boolean = key in COST_KEYS || key in NUCLEUS_MATERIAL_KEYS
+    fun isNucleusMaterial(key: String): Boolean = key in NUCLEUS_MATERIAL_KEYS
 
     fun onItemRemoved(key: String, amount: Int) {
-        if (amount <= 0 || !isCostKey(key) || isMiningConsumable(key)) return
-        // Corpse keys are charged in [onCorpseOpened] instead: the key vanishes in the same
-        // breath as the loot arrives and the corpse UI can swallow the inventory diff, which
-        // is how three opened corpses once produced only two key costs.
-        if (key in CORPSE_COST_KEYS) return
-
-        // A locally predicted removal can appear twice while the server confirms it.
+        val scope = TrackingEnvironment.captureScope ?: return
+        if (amount <= 0 || !isNucleusMaterial(key) || ActivityBucket.isPaused || !ActivityBucket.isCrystalHollowsArea()) return
         val now = System.currentTimeMillis()
-        val window = if (key == "REHEATED_GUMMY_POLAR_BEAR") {
-            CONSUMABLE_DEDUPE_MS
-        } else {
-            MATERIAL_DEDUPE_MS
-        }
-        val lastBooked = lastCostAt[key]
-        if (lastBooked != null && now - lastBooked < window) {
-            if (Debug.enabled) Debug.log("[cost] ignored repeated $key (+$amount)")
-            return
-        }
-        lastCostAt[key] = now
-
-        // Nucleus materials are not charged when they disappear: they are charged in one go
-        // when the loot bundle opens, see [onNucleusOpened].
-        if (key in NUCLEUS_MATERIAL_KEYS) {
-            val now = System.currentTimeMillis()
-            val previous = pendingNucleus[key]
-            val carried = if (previous != null && now - previous.atMs <= NUCLEUS_PARK_MS) previous.amount else 0L
-            pendingNucleus[key] = ParkedMaterial(carried + amount, now)
-            if (Debug.enabled) Debug.log("[cost] parked $key x$amount for nucleus")
-            return
-        }
-
-        val activity = ActivityBucket.bucketForPickup()
-        if (activity == null) {
-            Debug.decision("[cost] dropped $key x$amount (no bucket)")
-            return
-        }
-        bookItemCost(activity, key, amount)
+        val parts = pendingNucleus.getOrPut(key) { mutableListOf() }
+        parts.removeAll { it.scope != scope || now - it.atMs > NUCLEUS_PARK_MS }
+        parts.add(ParkedMaterial(amount, now, scope))
+        if (Debug.enabled) Debug.log("[cost] parked $key x$amount for nucleus")
     }
 
-    fun onMiningConsumableUsed(key: String, amount: Int) {
-        if (!isMiningConsumable(key) || amount <= 0) return
+    fun onConsumableUsed(key: String, amount: Int) {
+        val scope = TrackingEnvironment.captureScope ?: return
+        if (ActivityBucket.isPaused || !isTrackedConsumable(key) || amount <= 0) return
+        val now = System.currentTimeMillis()
+        if (key == GUMMY_BEAR) {
+            if (ActivityBucket.isInRift()) return
+            val slice = ActivityBucket.slayerConsumableSlice
+            if (slice == null) slayerConsumables.record(amount, now)
+            else BucketLedger.recordItemCost(scope, Activity.SLAYER, slice, key, amount, now)
+            return
+        }
         if (ActivityBucket.isCrystalHollowsArea() && !ActivityBucket.isPickupAllowed()) return
-        // The player may consume it in the Hub before warping to a mining area.
-        bookItemCost(Activity.MINING, key, amount)
+        BucketLedger.recordItemCost(scope, Activity.MINING, ActivityBucket.MINING_NORMAL, key, amount, now)
     }
 
-    private fun bookItemCost(activity: Activity, key: String, amount: Int) {
-        val bucket = BucketLedger.storage(activity)
-        Debug.decision("[cost] booked $key x$amount -> ${activity.name.lowercase()}")
-        bucket.sessionCosts.merge(key, amount.toLong(), Long::plus)
-        bucket.totalCosts.merge(key, amount.toLong(), Long::plus)
-        BucketLedger.saveContentChange()
+    internal fun settleSlayerConsumables(scope: TrackingScope, slice: String, now: Long) {
+        slayerConsumables.settle(now) { amount, usedAt ->
+            BucketLedger.recordItemCost(scope, Activity.SLAYER, slice, GUMMY_BEAR, amount, usedAt)
+        }
     }
 
     /**
@@ -202,7 +166,16 @@ object CostLedger {
      * booked from chat even when the inventory scan never saw the key leave. [keyConsumed] is
      * false when the Resourceful perk saved the key.
      */
-    fun onCorpseOpened(corpseType: String, keyConsumed: Boolean) {
+    fun onCorpseOpened(scope: TrackingScope, corpseType: String, keyConsumed: Boolean) =
+        recordCorpseKeyCost(scope, corpseType, keyConsumed, observedAt = System.currentTimeMillis(), allowClosing = false)
+
+    internal fun recordCorpseKeyCost(
+        scope: TrackingScope,
+        corpseType: String,
+        keyConsumed: Boolean,
+        observedAt: Long,
+        allowClosing: Boolean,
+    ) {
         val key = when (corpseType.uppercase()) {
             "UMBER" -> "UMBER_KEY"
             "TUNGSTEN" -> "TUNGSTEN_KEY"
@@ -211,40 +184,36 @@ object CostLedger {
         }
         if (!keyConsumed) return
 
-        if (!ActivityBucket.canBookMiningSliceLoot()) return
-        val bucket = BucketLedger.sliceStorage(Activity.MINING, ActivityBucket.MINING_CORPSE)
-        bucket.sessionCosts.merge(key, 1L, Long::plus)
-        bucket.totalCosts.merge(key, 1L, Long::plus)
-        BucketLedger.saveContentChange()
+        BucketLedger.recordSettledItemCost(
+            scope, Activity.MINING, ActivityBucket.MINING_CORPSE, key, 1, observedAt, allowClosing,
+        )
     }
 
     /**
      * Moves corpse/nucleus key costs that older builds booked into the plain mining slice.
      * Idempotent: once a key is gone from the mining slice there is nothing left to move.
      */
-    fun migrateMiningCosts() {
-        val data = PersistentDataManager.skbprofitrackerData
-        val mining = data.miningTypes[ActivityBucket.MINING_NORMAL] ?: return
+    fun migrateMiningCosts(data: SkbData): Boolean {
+        val mining = data.miningTypes[ActivityBucket.MINING_NORMAL] ?: return false
 
         var moved = false
         for ((keys, slice) in listOf(
             CORPSE_COST_KEYS to ActivityBucket.MINING_CORPSE,
             NUCLEUS_COST_KEYS to ActivityBucket.MINING_NUCLEUS,
         )) {
-            val target = data.miningTypeBucket(slice)
             for (key in keys) {
                 mining.sessionCosts.remove(key)?.let {
-                    target.sessionCosts.merge(key, it, Long::plus)
+                    data.miningTypeBucket(slice).sessionCosts.merge(key, it, Long::plus)
                     moved = true
                 }
                 mining.totalCosts.remove(key)?.let {
-                    target.totalCosts.merge(key, it, Long::plus)
+                    data.miningTypeBucket(slice).totalCosts.merge(key, it, Long::plus)
                     moved = true
                 }
             }
         }
 
-        if (moved) BucketLedger.saveContentChange()
+        return moved
     }
 
     /**

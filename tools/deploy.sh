@@ -14,14 +14,15 @@ WAIT_SECONDS="${WAIT_SECONDS:-7200}"   # how long to wait for the client to clos
 POLL_SECONDS=5
 
 client_running() {
-    # Gradle and Kotlin daemons can linger after building. Treat other Java processes,
-    # including those we cannot inspect, as potential clients.
+    # Gradle, Kotlin and IntelliJ build processes can linger after building.
+    # Treat other Java processes, including those we cannot inspect, as potential clients.
     powershell.exe -NoProfile -NonInteractive -Command '
         $filter = "Name = {0}java.exe{0} OR Name = {0}javaw.exe{0}" -f [char]39
         $daemons = "(?:^|\s)(?:org\.gradle\.launcher\.daemon\.bootstrap\.GradleDaemon|org\.jetbrains\.kotlin\.daemon\.KotlinCompileDaemon)(?:\s|$)"
+        $intellijBuild = "(?:^|\s)org\.jetbrains\.jps\.cmdline\.Launcher\s+.*\s+org\.jetbrains\.jps\.cmdline\.BuildMain(?:\s|$)"
         try {
             $processes = Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop
-            if ($processes | Where-Object { $_.CommandLine -notmatch $daemons }) { exit 0 }
+            if ($processes | Where-Object { $_.CommandLine -notmatch $daemons -and $_.CommandLine -notmatch $intellijBuild }) { exit 0 }
             exit 3
         } catch { exit 0 }
     ' >/dev/null 2>&1
@@ -32,7 +33,7 @@ client_running() {
 version="${1:-$(sed -n 's/^mod\.version=//p' "$REPO/gradle.properties" | tr -d '\r')}"
 jar="$REPO/build/versions/skbProfiTracker-$version+26.2-fabric.jar"
 if [ "$#" -eq 0 ] && [ ! -f "$jar" ]; then
-    jar=$(ls -t "$REPO"/build/versions/skbProfiTracker-*.jar 2>/dev/null | head -n 1)
+    jar=$(ls -t "$REPO"/build/versions/skbProfiTracker-*+26.2-fabric.jar 2>/dev/null | head -n 1)
 fi
 if [ ! -f "$jar" ]; then
     echo "no build output for $version in $REPO/build/versions" >&2
@@ -40,6 +41,13 @@ if [ ! -f "$jar" ]; then
 fi
 
 name=$(basename "$jar")
+case "$name" in
+    *+26.2-fabric.jar) ;;
+    *)
+        echo "refusing to deploy non-26.2 build: $name" >&2
+        exit 6
+        ;;
+esac
 
 # Refuse to install a build whose decision table fails: a successful compile only proves the
 # Kotlin is valid, not that the scanner still classifies sack moves correctly.
@@ -65,19 +73,34 @@ while client_running; do
     waited=$((waited + POLL_SECONDS))
 done
 
-cp "$jar" "$DEST/$name" || exit 3
-
-# Drop older builds so the loader cannot pick two copies of the same mod.
-for old in "$DEST"/skbProfiTracker-*.jar; do
-    [ "$old" = "$DEST/$name" ] || rm -f "$old"
-done
-
-python - "$DEST/$name" <<'PY'
+staged=$(mktemp "$DEST/.${name}.XXXXXXXX.tmp") || exit 3
+trap 'rm -f -- "$staged"' EXIT
+cp "$jar" "$staged" || exit 3
+verified=$(python - "$jar" "$staged" <<'PY'
 import hashlib, sys, zipfile
+from pathlib import Path
 
-path = sys.argv[1]
-archive = zipfile.ZipFile(path)
-digest = hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
-print(f"deployed {path}")
-print(f"entries {len(archive.namelist())} testzip {archive.testzip()} sha256 {digest}")
+source, staged = map(Path, sys.argv[1:])
+digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+if digest != hashlib.sha256(source.read_bytes()).hexdigest():
+    sys.exit("staged JAR does not match build output")
+with zipfile.ZipFile(staged) as archive:
+    bad_entry = archive.testzip()
+    if bad_entry is not None:
+        sys.exit(f"corrupt JAR entry: {bad_entry}")
+    print(f"entries {len(archive.namelist())} testzip {bad_entry} sha256 {digest}")
 PY
+) || exit 3
+
+if client_running; then
+    echo "client started during validation, keeping the previous jar in place" >&2
+    exit 2
+fi
+mv -f -- "$staged" "$DEST/$name" || exit 3
+
+# Drop older 26.2 builds so the loader cannot pick two copies of this variant.
+for old in "$DEST"/skbProfiTracker-*+26.2-fabric.jar; do
+    [ "$old" = "$DEST/$name" ] || rm -f -- "$old" || exit 3
+done
+echo "deployed $DEST/$name"
+echo "$verified"

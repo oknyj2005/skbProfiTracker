@@ -1,6 +1,11 @@
 package com.skbprofitracker.features.commands
 
-import com.skbprofitracker.features.overlays.base.TrackerViewMode
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
+import com.skbprofitracker.environment.TrackingScopeChanged
+import com.skbprofitracker.events.EventBus
+import com.skbprofitracker.events.publishers.PickupSettlement
+import com.skbprofitracker.tracker.TrackerViewMode
 import com.skbprofitracker.price.PriceMode
 import com.skbprofitracker.tracker.Activity
 import com.skbprofitracker.tracker.ActivityBucket
@@ -29,8 +34,16 @@ object SkbProfitCommand {
     private val resetConfirmation = ResetConfirmation<TrackerViewTarget>()
 
     fun init() {
+        EventBus.subscribe(TrackingScopeChanged::class) { resetConfirmation.clear() }
         RegisterUtils.command(COMMAND_NAME) { args ->
-            when (args.firstOrNull()?.lowercase()) {
+            val scope = TrackingEnvironment.refresh()
+            val action = args.firstOrNull()?.lowercase()
+            val confirming = action == "reset" && args.getOrNull(1).equals("confirm", ignoreCase = true)
+            if (scope == null && action != null && action !in listOf("gui", "debug") && !confirming) {
+                ChatUtils.sendLocalChat(statusLine(), true)
+                return@command
+            }
+            when (action) {
                 "gui" -> MoveGuis.moveAllGuis()
                 "pause" -> togglePause()
                 "start", "resume" -> startOrResume()
@@ -39,9 +52,13 @@ object SkbProfitCommand {
                 "slayer" -> setFilter(Activity.SLAYER, args.drop(1).joinToString(" "))
                 "mining" -> setFilter(Activity.MINING, args.drop(1).joinToString(" "))
                 "mode" -> switchMode(args.getOrNull(1))
+                "nucleustime" -> setNucleusTiming(args.getOrNull(1))
+                "filter" -> applyFilterLink(scope, args)
                 "price" -> switchPrice(args.getOrNull(1))
                 "costs" -> printCosts()
                 "loot" -> printLoot(args.getOrNull(1))
+                "explain" -> if (scope != null) explainPickup(scope, args.drop(1).joinToString(" "))
+                "review" -> if (scope != null) reviewPickups(scope)
                 "debug" -> {
                     Debug.enabled = !Debug.enabled
                     Debug.verbose = Debug.enabled
@@ -49,12 +66,62 @@ object SkbProfitCommand {
                         "§7Diagnostics ${if (Debug.enabled) "§aon" else "§coff"}§7 (verbose ${if (Debug.verbose) "§aon" else "§coff"}§7).",
                         true,
                     )
+                    ChatUtils.sendLocalChat("§7env=${environmentName()}", true)
                     ActivityBucket.debugLines().forEach { ChatUtils.sendLocalChat(it, true) }
                     ChatUtils.sendLocalChat("§8loaded build: §7${buildStamp()}", true)
                     ChatUtils.sendLocalChat("§8icon candidates: §7[⛁ Skb] §8| §7[⛃ Skb] §8| §7[✪ Skb] §8| §7[◉ Skb]", true)
                 }
                 else -> ChatUtils.sendLocalChat(statusLine(), true)
             }
+        }
+    }
+
+    private fun explainPickup(scope: TrackingScope, query: String) {
+        val keys = if (query.isBlank()) emptySet() else {
+            val entry = ItemTable.getByKey(query.uppercase(Locale.ROOT))
+            if (entry != null) setOf(entry.key) else ItemTable.getChatKeys(query)
+        }
+        if (query.isNotBlank() && keys.isEmpty()) {
+            ChatUtils.sendLocalChat("§eUnknown item. Use /skbprofit explain <item name or key>.", true)
+            return
+        }
+        val entries = PickupSettlement.session(scope).reconciliation.journal.recent(keys)
+        if (entries.isEmpty()) {
+            ChatUtils.sendLocalChat("§7No recent pickup decisions for this query.", true)
+            return
+        }
+        ChatUtils.sendLocalChat("§7Recent pickup decisions · ${scope.env}", true)
+        val time = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
+        for (entry in entries) {
+            val batch = if (entry.batch == 0L) "" else " #${entry.batch}"
+            val quantity = if (entry.amount == 0L) "" else " ${entry.amount}"
+            val evidence = if (entry.evidence == 0L) "" else " evidence #${entry.evidence} (${entry.remaining} left)"
+            val credit = if (entry.credit == 0L) "" else
+                " credit #${entry.credit} [S ${entry.sessionDelta ?: 0}, T ${entry.totalDelta ?: 0}]"
+            val detail = entry.detail?.let { " · $it" }.orEmpty()
+            val label = entry.kind.name.lowercase(Locale.ROOT).replace('_', ' ')
+            ChatUtils.sendLocalChat("§8${time.format(Date(entry.atMs))} $label$batch §f${entry.item.orEmpty()}$quantity$evidence$credit$detail", true)
+        }
+    }
+
+    private fun reviewPickups(scope: TrackingScope) {
+        val journal = PickupSettlement.session(scope).reconciliation.journal
+        val summary = journal.reviewSummary()
+        if (summary.isEmpty()) {
+            ChatUtils.sendLocalChat("§7No pickup flags on this connection.", true)
+            return
+        }
+        val anomalies = summary.filter { (reason, _) -> reason.invariant }.sumOf { it.second }
+        val uncertain = summary.filterNot { (reason, _) -> reason.invariant }.sumOf { it.second }
+        ChatUtils.sendLocalChat("§7Pickup review · ${scope.env} · §c$anomalies consistency flags §7· §e$uncertain to review", true)
+        val time = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
+        for (entry in journal.recentReview().asReversed()) {
+            val batch = if (entry.batch == 0L) "" else " #${entry.batch}"
+            val item = entry.item?.let { " · $it" }.orEmpty()
+            val detail = entry.detail?.let { " · $it" }.orEmpty()
+            val color = if (entry.reason.invariant) "§c" else "§e"
+            ChatUtils.sendLocalChat("§8${time.format(Date(entry.atMs))}$batch $color${entry.reason.label}§7$item$detail", true)
+            entry.source?.let { ChatUtils.sendLocalChat("§8$it", true) }
         }
     }
 
@@ -77,12 +144,12 @@ object SkbProfitCommand {
                 return
             }
         }
-        val activity = ActivityBucket.current
-        if (activity == null) {
+        val target = BucketLedger.currentTarget()
+        if (target == null) {
             ChatUtils.sendLocalChat("§cNo activity is running right now.", true)
             return
         }
-        requestReset(TrackerViewTarget(activity, BucketLedger.filterFor(activity), mode), Method.COMMAND)
+        requestReset(target.copy(mode = mode), Method.COMMAND)
     }
 
     fun isOverlaySessionResetArmed(target: TrackerViewTarget, now: Long): Boolean =
@@ -94,6 +161,7 @@ object SkbProfitCommand {
     }
 
     private fun requestReset(target: TrackerViewTarget, method: Method) {
+        if (TrackingEnvironment.refresh() != target.scope) return
         val id = resetConfirmation.request(target, method, System.currentTimeMillis())
         if (id == null) {
             confirmReset(target)
@@ -114,7 +182,10 @@ object SkbProfitCommand {
     }
 
     private fun confirmReset(target: TrackerViewTarget) {
-        BucketLedger.reset(target)
+        if (!BucketLedger.reset(target)) {
+            ChatUtils.sendLocalChat("§eThis reset confirmation is no longer active.", true)
+            return
+        }
         ProfitOverlay.invalidate()
         ChatUtils.sendLocalChat("§aCleared ${target.label}.", true)
     }
@@ -201,10 +272,30 @@ object SkbProfitCommand {
         if (announce) ChatUtils.sendLocalChat("§7Pricing with §6${mode.name.lowercase()}§7.", true)
     }
 
+    private fun setNucleusTiming(argument: String?) {
+        val enabled = when (argument?.lowercase()) {
+            null -> !BucketLedger.nucleusTiming
+            "on" -> true
+            "off" -> false
+            else -> {
+                ChatUtils.sendLocalChat("§eUsage: /skbprofit nucleustime [on|off]", true)
+                return
+            }
+        }
+        BucketLedger.nucleusTiming = enabled
+        ActivityBucket.applyNucleusTimingPreference()
+        ProfitOverlay.invalidate()
+        ChatUtils.sendLocalChat("§7Crystal Hollows timing on entry: §f${if (enabled) "on" else "off"}", true)
+    }
+
     private fun printCosts() {
-        val activity = ActivityBucket.current
+        val activity = BucketLedger.currentTarget()?.activity
         if (activity == null) {
             ChatUtils.sendLocalChat("§cNo activity is running right now.", true)
+            return
+        }
+        if (activity == Activity.RIFT) {
+            ChatUtils.sendLocalChat("§7Rift tracks active time, boss kills and loot quantities.", true)
             return
         }
 
@@ -238,7 +329,7 @@ object SkbProfitCommand {
 
     /** Chat menu listing every slice of the running activity, each line clickable to filter. */
     fun printTypes() {
-        val activity = ActivityBucket.current
+        val activity = BucketLedger.currentTarget()?.activity
         if (activity == null) {
             ChatUtils.sendLocalChat("§cNo activity is running right now.", true)
             return
@@ -247,6 +338,7 @@ object SkbProfitCommand {
     }
 
     private fun printTypes(activity: Activity) {
+        val scope = TrackingEnvironment.scope ?: return
         val options = BucketLedger.availableFilters(activity)
         if (options.isEmpty()) {
             ChatUtils.sendLocalChat("§7The Rift has a single bucket.", true)
@@ -256,6 +348,7 @@ object SkbProfitCommand {
         val title = activity.bucketKey.replaceFirstChar { it.uppercase() }
         val filter = BucketLedger.filterFor(activity)
         val sub = subcommand(activity)
+        val filterCommand = "$COMMAND_NAME filter ${scope.connectionId} ${scope.env.name.lowercase()} $sub"
         ChatUtils.sendLocalChat("§7$title types §8— click one to filter", true)
 
         val rows = types.map { type ->
@@ -273,7 +366,7 @@ object SkbProfitCommand {
         val perHourWidth = rows.filter { it.perHourAllowed }.maxOfOrNull { it.perHour().length } ?: 0
 
         val allMark = if (filter == BucketLedger.ALL) "§a▶ " else "§8- "
-        ChatUtils.sendLocalChatWithCommand("$allMark§f[All]", "$COMMAND_NAME $sub all")
+        ChatUtils.sendLocalChatWithCommand("$allMark§f[All]", "$filterCommand all")
 
         for (row in rows) {
             val mark = if (filter == row.name) "§a▶ " else "§8- "
@@ -288,11 +381,11 @@ object SkbProfitCommand {
                 "$mark$name §8${row.hours().padStart(hourWidth)} " +
                     "§6${coins(row.value).padStart(valueWidth)}$perHour$suffix"
             }
-            ChatUtils.sendLocalChatWithCommand(line, "$COMMAND_NAME $sub ${row.name}")
+            ChatUtils.sendLocalChatWithCommand(line, "$filterCommand ${row.name}")
         }
     }
 
-    private data class TypeRow(
+    private class TypeRow(
         val name: String,
         val seconds: Long,
         val value: Double,
@@ -313,6 +406,18 @@ object SkbProfitCommand {
         Activity.SLAYER -> "slayer"
         Activity.MINING -> "mining"
         Activity.RIFT -> "rift"
+    }
+
+    private fun applyFilterLink(scope: TrackingScope?, args: Array<String>) {
+        if (scope == null || args.getOrNull(1)?.toLongOrNull() != scope.connectionId ||
+            args.getOrNull(2) != scope.env.name.lowercase()
+        ) return
+        val activity = when (args.getOrNull(3)) {
+            "mining" -> Activity.MINING
+            "slayer" -> Activity.SLAYER
+            else -> return
+        }
+        setFilter(activity, args.drop(4).joinToString(" "))
     }
 
     private fun setFilter(activity: Activity, raw: String?) {
@@ -349,9 +454,11 @@ object SkbProfitCommand {
         SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(millis))
     }.getOrDefault("unknown")
 
+    private fun environmentName(): String = TrackingEnvironment.env.name.lowercase()
+
     private fun statusLine(): String {
-        val where = "§8world=§7${ActivityBucket.world} §8zone=§7${ActivityBucket.zone}"
-        val activity = ActivityBucket.current
+        val where = "§7env=${environmentName()} §8world=§7${ActivityBucket.world} §8zone=§7${ActivityBucket.zone}"
+        val activity = BucketLedger.currentTarget()?.activity
         if (activity == null) {
             return "§7Idle. §8Mining, Slayer and Rift are the tracked activities. $where"
         }
@@ -362,6 +469,7 @@ object SkbProfitCommand {
             ActivityBucket.isCountingFor(activity, view.filter) -> "§arunning"
             else -> "§7idle"
         }
-        return "§7${activity.bucketKey}: $state §8| §6${view.items.size} types §8| §7${view.elapsedSeconds}s | $where"
+        val bosses = if (activity == Activity.RIFT) " §8| §7${view.bosses} kills" else ""
+        return "§7${activity.bucketKey}: $state §8| §6${view.items.size} types §8| §7${view.elapsedSeconds}s$bosses | $where"
     }
 }

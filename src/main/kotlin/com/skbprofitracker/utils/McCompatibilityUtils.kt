@@ -15,19 +15,3 @@ fun Minecraft.setScreenCompat(screen: Screen?) {
 fun Minecraft.addClientChatMessageCompat(message: Component) {
     gui.hud.getChat().addClientSystemMessage(message)
 }
-
-fun Minecraft.showTitleCompat(title: Component, subtitle: Component, fadeIn: Int, stay: Int, fadeOut: Int) {
-    gui.hud.apply {
-        setTimes(fadeIn, stay, fadeOut)
-        setTitle(title)
-        setSubtitle(subtitle)
-    }
-}
-
-fun openUriCompat(url: String) {
-    net.minecraft.util.Util.getPlatform().openUri(url)
-}
-
-fun openPathCompat(path: java.nio.file.Path) {
-    net.minecraft.util.Util.getPlatform().openUri(path.toUri().toString())
-}

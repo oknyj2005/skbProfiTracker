@@ -24,10 +24,12 @@ object PriceCache {
     private const val BAZAAR_REFRESH_SECONDS = 300L
     private const val AUCTION_REFRESH_SECONDS = 120L
 
-    private val client: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(15))
-        .followRedirects(HttpClient.Redirect.NORMAL)
-        .build()
+    private val client by lazy {
+        HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build()
+    }
 
     private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "skb-profit-prices").apply { isDaemon = true }
@@ -96,13 +98,15 @@ object PriceCache {
             val sellOffer = HashMap<String, Double>(products.size() * 2)
 
             for ((id, element) in products.entrySet()) {
-                val product = element.asJsonObject
+                val product = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
 
-                product.getAsJsonArray("sell_summary")?.firstOrNull()?.asJsonObject
-                    ?.get("pricePerUnit")?.asDouble?.let { instaSell[id] = it }
+                product.getAsJsonArray("sell_summary")?.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("pricePerUnit")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble
+                    ?.takeIf { it.isFinite() && it > 0.0 }?.let { instaSell[id] = it }
 
-                product.getAsJsonArray("buy_summary")?.firstOrNull()?.asJsonObject
-                    ?.get("pricePerUnit")?.asDouble?.let { sellOffer[id] = it }
+                product.getAsJsonArray("buy_summary")?.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("pricePerUnit")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble
+                    ?.takeIf { it.isFinite() && it > 0.0 }?.let { sellOffer[id] = it }
             }
 
             if (instaSell.isEmpty()) return
@@ -124,8 +128,10 @@ object PriceCache {
             val auctionLbin = HashMap<String, Double>(8192)
             for ((id, element) in root.asJsonObject.entrySet()) {
                 if (!element.isJsonPrimitive) continue
-                val value = element.asDouble
-                if (value > 0.0) auctionLbin[id] = value
+                val primitive = element.asJsonPrimitive
+                if (!primitive.isNumber) continue
+                val value = primitive.asDouble
+                if (value.isFinite() && value > 0.0) auctionLbin[id] = value
             }
 
             if (auctionLbin.isEmpty()) return

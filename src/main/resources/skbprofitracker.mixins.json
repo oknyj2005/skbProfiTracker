@@ -4,14 +4,13 @@
 	"compatibilityLevel": "${java_version}",
 	"client": [
 		"ScreenMixin",
-		"AbstractContainerScreenMixin",
 		"GuiMixin",
 		"MultiPlayerGameModeMixin",
 		"ClientLevelMixin",
 		"ClientCommonPacketListenerMixin",
+		"ClientCommonConnectionAccessor",
 		"ClientPacketListenerMixin",
-		"MinecraftMixin",
-		"EntityAccessor"
+		"MinecraftMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

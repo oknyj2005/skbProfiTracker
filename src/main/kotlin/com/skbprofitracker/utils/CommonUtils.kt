@@ -2,13 +2,24 @@ package com.skbprofitracker.utils
 
 import com.skbprofitracker.SkbMod
 import com.skbprofitracker.utils.enums.ColorCodes.*
+import java.math.RoundingMode
+import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
 import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import net.minecraft.network.chat.Component
 import kotlin.math.abs
 
 object CommonUtils {
+    private val shortOneDecimal = DecimalFormat("0.#", DecimalFormatSymbols.getInstance(Locale.US)).apply {
+        roundingMode = RoundingMode.HALF_UP
+    }
+    private val shortTwoDecimals = DecimalFormat("0.##", DecimalFormatSymbols.getInstance(Locale.US)).apply {
+        roundingMode = RoundingMode.HALF_UP
+    }
+
     fun formatNumberWithSpaces(number: Int): String {
         val isNegative = number < 0
         val absNumber = Math.abs(number)
@@ -26,18 +37,6 @@ object CommonUtils {
         return text.split(separator).joinToString(" ") { word ->
             word.lowercase().replaceFirstChar { it.uppercase() }
         }
-    }
-
-    /**
-    * Get suitable article (A/An) depending on the passed string.
-    * @param str The string to get the article for.
-    * @param makeLowerCase Whether to make the returned string lowercase (a/an).
-    * @returns {string} Article (A/An)
-    */
-    fun getArticle(str: String, makeLowerCase: Boolean = false): String {
-        val isFirstLetterVowel = listOf('a', 'e', 'i', 'o', 'u').contains(str[0].lowercaseChar())
-        val article = if (isFirstLetterVowel) "An" else "A"
-        return if (makeLowerCase) article.lowercase() else article
     }
 
     /**
@@ -94,7 +93,7 @@ object CommonUtils {
 
     /**
      * Formats a number to a short representation (e.g., 1000 -> "1k", 1000000 -> "1M", 100500 -> "100.5k", 1500000 -> "1.5M", 1560000000 -> "1.56B")
-     * Can use . or , as a separator depending on locale.
+     * Uses a decimal point in the HUD and commands.
      * @param number The number to format.
      * @return The formatted string or null if the number is 0 or invalid.
      */
@@ -105,58 +104,15 @@ object CommonUtils {
         val absNumber = abs(number)
  
         var formattedNumber = when {
-            absNumber >= 1_000_000_000 -> {
-                val billions = String.format("%.2f", absNumber / 1_000_000_000.0)
-                    .trimEnd('0')
-                    .trimEnd('.', ',')
-                "${billions}B"
-            }
-            absNumber >= 1_000_000 -> {
-                String.format("%.1fM", absNumber / 1_000_000.0)
-                    .replace(".0M", "M")
-                    .replace(",0M", "M")
-            }
-            absNumber >= 1_000 -> {
-                String.format("%.1fk", absNumber / 1_000.0)
-                    .replace(".0k", "k")
-                    .replace(",0k", "k")
-            }
+            absNumber >= 1_000_000_000 -> shortTwoDecimals.format(absNumber / 1_000_000_000.0) + "B"
+            absNumber >= 1_000_000 -> shortOneDecimal.format(absNumber / 1_000_000.0) + "M"
+            absNumber >= 1_000 -> shortOneDecimal.format(absNumber / 1_000.0) + "k"
             else -> absNumber.toLong().toString()
         }
 
-        formattedNumber = formattedNumber.replace("1000k", "1M")
+        formattedNumber = formattedNumber.replace("1000k", "1M").replace("1000M", "1B")
 
-        return if (isNegative) "-$formattedNumber" else formattedNumber
-    }
-
-    /**
-     * Parses a short number string to a Double (e.g., "1K" -> 1000.0, "69M" -> 69000000.0, "521.8k" -> 521800.0)
-     * @param shortNumber The short number string to parse.
-     * @return The parsed number as Double, or 0.0 if parsing fails.
-     */
-    fun parseShortNumber(shortNumber: String): Double {
-        if (shortNumber.isBlank()) return 0.0
-        
-        val cleaned = shortNumber.trim().uppercase()
-        
-        return try {
-            when {
-                cleaned.endsWith("B") -> {
-                    cleaned.dropLast(1).toDoubleOrNull()?.let { it * 1_000_000_000 } ?: 0.0
-                }
-                cleaned.endsWith("M") -> {
-                    cleaned.dropLast(1).toDoubleOrNull()?.let { it * 1_000_000 } ?: 0.0
-                }
-                cleaned.endsWith("K") -> {
-                    cleaned.dropLast(1).toDoubleOrNull()?.let { it * 1_000 } ?: 0.0
-                }
-                else -> {
-                    cleaned.replace(",", "").toDoubleOrNull() ?: 0.0
-                }
-            }
-        } catch (e: Exception) {
-            0.0
-        }
+        return if (isNegative && formattedNumber != "0") "-$formattedNumber" else formattedNumber
     }
 
     /**
@@ -217,25 +173,6 @@ object CommonUtils {
             VERY_SPECIAL.code -> "Very Special"
             else -> ""
         }
-    }
-
-    /**
-     * Generates a random message ID to avoid "You cannot send the same message twice" in all chat.
-     * @return The message ID.
-     */
-    fun getMessageId(): String {
-        return "@" + (1..10).map { (('0'..'9') + ('a'..'z') + ('A'..'Z')).random() }.joinToString("")
-    }
-
-    /**
-     * Formats the location coordinates to a Patcher formattted string.
-     * @param x The x coordinate.
-     * @param y The y coordinate.
-     * @param z The z coordinate.
-     * @return The formatted location: "x: 123, y: 123, z: 123".
-     */
-    fun getFormattedLocation(x: Double, y: Double, z: Double): String {
-        return "x: ${Math.round(x)}, y: ${Math.round(y)}, z: ${Math.round(z)}"
     }
 
     /**

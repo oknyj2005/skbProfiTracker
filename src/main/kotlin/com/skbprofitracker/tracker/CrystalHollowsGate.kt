@@ -195,7 +195,9 @@ internal class CrystalHollowsGate(
         return true
     }
 
-    fun extendActiveSignal(now: Long) {
+    fun onBossFight(now: Long) {
+        if (!hasStrongSignal) lastSignalSource = "boss fight"
+        hasStrongSignal = true
         lastSignalMs = now
     }
 

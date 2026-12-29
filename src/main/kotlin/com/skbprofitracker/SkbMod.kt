@@ -1,25 +1,26 @@
 package com.skbprofitracker
 
+import com.skbprofitracker.environment.TrackingEnvironment
 import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.publishers.InventoryItemPickupPublisher
 import com.skbprofitracker.events.publishers.PetLevelUpPublisher
+import com.skbprofitracker.events.publishers.PickupSettlement
 import com.skbprofitracker.events.publishers.CorpseLootPublisher
 import com.skbprofitracker.events.publishers.EssenceWatcher
 import com.skbprofitracker.events.publishers.FossilExcavation
 import com.skbprofitracker.events.publishers.NucleusLootPublisher
 import com.skbprofitracker.events.publishers.PurseWatcher
+import com.skbprofitracker.events.publishers.RiftBossPublisher
 import com.skbprofitracker.events.publishers.SacksItemPickupPublisher
 import com.skbprofitracker.items.ItemTable
 import com.skbprofitracker.price.PriceCache
 import com.skbprofitracker.features.commands.SkbProfitCommand
 import com.skbprofitracker.tracker.ActivityBucket
 import com.skbprofitracker.tracker.BucketLedger
+import com.skbprofitracker.tracker.CostLedger
 import com.skbprofitracker.tracker.PetTracker
 import com.skbprofitracker.tracker.ProfitOverlay
-import com.skbprofitracker.utils.ChatUtils
 import com.skbprofitracker.utils.ColorUtils
-import com.skbprofitracker.utils.GuiUtils
-import com.skbprofitracker.utils.PlayerUtils
 import com.skbprofitracker.utils.WorldUtils
 import com.skbprofitracker.utils.data.PersistentDataManager
 import com.skbprofitracker.utils.gui.MoveGuis
@@ -57,8 +58,11 @@ class SkbMod : ClientModInitializer {
         version = getModVersion()
         LOGGER.info("Loading $MOD_NAME v$version for $mcVersion...")
 
+        PickupSettlement.registerFinalSettlement()
         PersistentDataManager.init()
         EventBus.init()
+        TrackingEnvironment.init()
+        WorldUtils.init()
 
         // Data
         ItemTable.init()
@@ -66,27 +70,26 @@ class SkbMod : ClientModInitializer {
 
         // Trackers
         BucketLedger.init()
+        CostLedger.init()
         ActivityBucket.init()
         PetTracker.init()
         ProfitOverlay.init()
         SkbProfitCommand.init()
 
         // Utils
-        WorldUtils.init()
-        PlayerUtils.init()
-        ChatUtils.init()
         ColorUtils.init()
-        GuiUtils.init()
 
         // Event publishers
         PetLevelUpPublisher.init()
         PurseWatcher.init()
+        RiftBossPublisher.init()
         CorpseLootPublisher.init()
         FossilExcavation.init()
         EssenceWatcher.init()
         NucleusLootPublisher.init()
         SacksItemPickupPublisher.init()
         InventoryItemPickupPublisher.init()
+        PickupSettlement.init()
 
         MoveGuis.init()
 

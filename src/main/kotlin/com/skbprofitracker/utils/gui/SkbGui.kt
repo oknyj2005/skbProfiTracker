@@ -11,6 +11,9 @@ import com.skbprofitracker.utils.enums.Alignment
 import com.skbprofitracker.utils.enums.ColorCodes.*
 import com.skbprofitracker.utils.data.PersistentDataManager
 import net.minecraft.network.chat.Component
+import net.minecraft.network.chat.FormattedText
+import net.minecraft.network.chat.Style
+import net.minecraft.util.StringDecomposer
 import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.client.gui.screens.Screen
@@ -116,9 +119,9 @@ object Table {
             if (row.size >= columnCount) row else row + List(columnCount - row.size) { "" }
         }
 
-        val separatorWidth = font.width(Component.literal(separator))
+        val separatorWidth = font.width(separator)
         val columnWidths = (0 until columnCount).map { col ->
-            normalizedRows.maxOf { font.width(Component.literal(it[col])) }
+            normalizedRows.maxOf { font.width(it[col]) }
         }
         val enabled = columnWidths.map { it > 0 }
 
@@ -285,7 +288,7 @@ class SkbGui {
         return this
     }
 
-    private data class ScrollableLines(
+    private class ScrollableLines(
         val header: List<LineInfo>,
         val rows: List<LineInfo>,
         val footer: List<LineInfo>,
@@ -364,8 +367,15 @@ class SkbGui {
     }
 
     private fun onDraw(drawContext: GuiGraphics, textRenderer: Font, mcClient: Minecraft) {
-        if (mcClient.getScreenCompat() is InventoryScreen && isClickable) return
-        draw(drawContext, textRenderer, mcClient)
+        val screen = mcClient.getScreenCompat()
+        if (isClickable && screen is InventoryScreen) return
+        if (isClickable && screen is ChatScreen) {
+            val window = mcClient.window
+            val mouse = mcClient.mouseHandler
+            draw(drawContext, textRenderer, mcClient, mouse.getScaledXPos(window).toInt(), mouse.getScaledYPos(window).toInt())
+        } else {
+            draw(drawContext, textRenderer, mcClient)
+        }
     }
 
     private fun onPostDrawAfterBackground(event: ScreenAfterBackgroundRenderEvent) { // Draw in front of dark background when Inventory is opened
@@ -402,7 +412,7 @@ class SkbGui {
         val width = getLineWidth(frame.font, line)
         val start = alignedRowLeft(frame.hitbox.alignment, frame.hitbox.left, frame.hitbox.width, width)
         val suffix = line.clickSuffix ?: return frame.hitbox.containsX(mouseX, start, width)
-        val suffixWidth = frame.font.width(Component.literal(suffix))
+        val suffixWidth = frame.font.width(suffix)
         return frame.hitbox.containsX(mouseX, start + width - suffixWidth, suffixWidth)
     }
 
@@ -421,7 +431,7 @@ class SkbGui {
         }
         if (linesToUse.isEmpty()) return
         
-        val maxWidth = linesToUse.maxOfOrNull { textRenderer.width(Component.literal(it)) } ?: 0
+        val maxWidth = linesToUse.maxOfOrNull { textRenderer.width(it) } ?: 0
         val renderedWidth = (maxWidth * scale).toInt()
         
         // Convert current x from old alignment reference point to actual left edge (screen space)
@@ -443,10 +453,10 @@ class SkbGui {
     
     private fun getLineWidth(textRenderer: Font, lineInfo: LineInfo): Int {
         if (lineInfo.usesCells()) return lineInfo.tableWidth ?: 0
-        return textRenderer.width(Component.literal(lineInfo.text))
+        return textRenderer.width(lineInfo.text)
     }
 
-    private data class PreparedText(val xOffset: Int, val text: Component)
+    private class PreparedText(val xOffset: Int, val text: Component)
 
     private class OverlayLayout(
         val lines: List<LineInfo>,
@@ -457,7 +467,7 @@ class SkbGui {
         val hoveredRows = mutableMapOf<Int, List<PreparedText>>()
     }
 
-    private data class RenderedOverlay(
+    private class RenderedOverlay(
         val screen: Screen,
         val font: Font,
         val layout: OverlayLayout,
@@ -579,7 +589,7 @@ class SkbGui {
 
     private fun LineInfo?.usesCells(): Boolean = this != null && !this.cells.isNullOrEmpty()
 
-    private data class HoveredLineMetrics(
+    private class HoveredLineMetrics(
         val buttonsStr: String,
         val buttonsWidth: Int,
         val reservedWidth: Int,
@@ -597,13 +607,13 @@ class SkbGui {
         actions: List<LineAction>,
     ): HoveredLineMetrics {
         val buttonsStr = actions.joinToString("") { it.text }
-        val buttonsWidth = textRenderer.width(Component.literal(buttonsStr))
-        val reservedWidth = buttonsWidth + textRenderer.width(Component.literal(" "))
+        val buttonsWidth = textRenderer.width(buttonsStr)
+        val reservedWidth = buttonsWidth + textRenderer.width(" ")
         val usesCells = lineInfo.usesCells()
         val lineAvailableWidth = (maxWidth - reservedWidth).coerceAtLeast(0)
         val clippedLine = if (usesCells) line else trimTextEndingToMaxWidth(textRenderer, line, lineAvailableWidth)
         val clippedLineWidth = if (usesCells) lineInfo?.tableWidth ?: 0
-        else textRenderer.width(Component.literal(clippedLine))
+        else textRenderer.width(clippedLine)
         return HoveredLineMetrics(
             buttonsStr, buttonsWidth, reservedWidth, lineAvailableWidth, clippedLine, clippedLineWidth, usesCells,
         )
@@ -656,7 +666,7 @@ class SkbGui {
         firstColumnDrawLeftOverride: Int? = null,
     ): List<PreparedText> = buildList {
         val tableWidth = lineInfo.tableWidth
-            ?: lineInfo.cells!!.maxOf { it.xOffset + textRenderer.width(Component.literal(it.text)) }
+            ?: lineInfo.cells!!.maxOf { it.xOffset + textRenderer.width(it.text) }
         val defaultClipLeft = lineStartX
         val clipRight = clipRightOverride ?: (lineStartX + contentWidth)
         val cellOriginX = when (alignment) {
@@ -665,75 +675,28 @@ class SkbGui {
         }
         val firstColumnXOffset = lineInfo.cells!!.minOf { it.xOffset }
 
-        fun resolveCellDrawBounds(
-            cell: LineCell,
-            columnStart: Int,
-            columnEnd: Int,
-        ): Pair<Int, Int>? {
-            val isFirstColumnShifted = cell.xOffset == firstColumnXOffset && firstColumnDrawLeftOverride != null
-            if (isFirstColumnShifted) {
-                val drawLeft = firstColumnDrawLeftOverride!!
-                val drawRight = minOf(columnEnd, clipRight)
-                return if (drawRight <= drawLeft) null else drawLeft to drawRight
-            }
-
-            if (columnEnd <= defaultClipLeft || columnStart >= clipRight) return null
-            val drawLeft = maxOf(columnStart, defaultClipLeft)
-            val drawRight = minOf(columnEnd, clipRight)
-            return if (drawRight <= drawLeft) null else drawLeft to drawRight
-        }
-
-        fun getCellDisplayText(
-            cell: LineCell,
-            drawLeft: Int,
-            columnStart: Int,
-            isFirstColumnShifted: Boolean,
-            drawWidth: Int,
-        ): String? {
-            val cellText = if (isFirstColumnShifted) {
-                cell.text
-            } else {
-                var text = cell.text
-                val leadingSkip = drawLeft - columnStart
-                if (leadingSkip > 0) {
-                    text = trimTextLeading(textRenderer, text, leadingSkip)
-                }
-                text
-            }
-            if (cellText.isEmpty()) return null
-            val displayText = trimTextEndingToMaxWidth(textRenderer, cellText, drawWidth)
-            return displayText.takeIf { it.isNotEmpty() }
-        }
-
-        fun getCellDrawX(
-            drawLeft: Int,
-            drawRight: Int,
-            drawWidth: Int,
-            displayTextWidth: Int,
-            isFirstColumnShifted: Boolean,
-        ): Int = when {
-            isFirstColumnShifted -> drawLeft
-            alignment == Alignment.RIGHT -> drawRight - displayTextWidth
-            alignment == Alignment.CENTER -> drawLeft + (drawWidth - displayTextWidth) / 2
-            else -> drawLeft
-        }
-
         for (cell in lineInfo.cells) {
-            val cellTextWidth = textRenderer.width(Component.literal(cell.text))
-            val columnWidth = cell.columnWidth.takeIf { it > 0 } ?: cellTextWidth
+            val columnWidth = cell.columnWidth.takeIf { it > 0 } ?: textRenderer.width(cell.text)
             val columnStart = cellOriginX + cell.xOffset
-            val columnEnd = columnStart + columnWidth
-            val isFirstColumnShifted = cell.xOffset == firstColumnXOffset && firstColumnDrawLeftOverride != null
+            // Inline actions can move the first column instead of clipping its leading text.
+            val shiftedLeft = firstColumnDrawLeftOverride.takeIf { cell.xOffset == firstColumnXOffset }
+            val drawLeft = shiftedLeft ?: maxOf(columnStart, defaultClipLeft)
+            val drawRight = minOf(columnStart + columnWidth, clipRight)
+            if (drawRight <= drawLeft) continue
 
-            val bounds = resolveCellDrawBounds(cell, columnStart, columnEnd) ?: continue
-            val (drawLeft, drawRight) = bounds
             val drawWidth = drawRight - drawLeft
+            val text = if (shiftedLeft == null && drawLeft > columnStart) {
+                trimTextLeading(textRenderer, cell.text, drawLeft - columnStart)
+            } else cell.text
+            val displayText = trimTextEndingToMaxWidth(textRenderer, text, drawWidth)
+            if (displayText.isEmpty()) continue
 
-            val displayText = getCellDisplayText(cell, drawLeft, columnStart, isFirstColumnShifted, drawWidth)
-                ?: continue
-            val displayTextWidth = textRenderer.width(Component.literal(displayText))
-            val cellX = getCellDrawX(drawLeft, drawRight, drawWidth, displayTextWidth, isFirstColumnShifted)
-
+            val cellX = when {
+                shiftedLeft != null -> drawLeft
+                alignment == Alignment.RIGHT -> drawRight - textRenderer.width(displayText)
+                alignment == Alignment.CENTER -> drawLeft + (drawWidth - textRenderer.width(displayText)) / 2
+                else -> drawLeft
+            }
             add(PreparedText(cellX, Component.literal(displayText)))
         }
     }
@@ -748,26 +711,7 @@ class SkbGui {
      */
     private fun trimTextEndingToMaxWidth(textRenderer: Font, text: String, maxWidth: Int): String {
         if (maxWidth <= 0 || text.isEmpty()) return ""
-        if (textRenderer.width(Component.literal(text)) <= maxWidth) return text
-
-        val result = StringBuilder()
-        var i = 0
-        while (i < text.length) {
-            val ch = text[i]
-            if (ch == '§' && i + 1 < text.length) { // formatting code
-                result.append(ch)
-                result.append(text[i + 1])
-                i += 2
-                continue
-            }
-
-            val next = result.toString() + ch
-            if (textRenderer.width(Component.literal(next)) > maxWidth) break
-            result.append(ch)
-            i++
-        }
-
-        return result.toString()
+        return textRenderer.substrByWidth(FormattedText.of(text), maxWidth).string
     }
 
     /** 
@@ -777,18 +721,26 @@ class SkbGui {
     private fun trimTextLeading(textRenderer: Font, text: String, skipWidth: Int): String {
         if (skipWidth <= 0 || text.isEmpty()) return text
 
-        var index = 0
-        var removedWidth = 0
-        while (index < text.length && removedWidth < skipWidth) {
-            val nextIndex = if (text[index] == '§' && index + 1 < text.length) index + 2 else index + 1
-            removedWidth = textRenderer.width(Component.literal(text.substring(0, nextIndex)))
-            index = nextIndex
+        val beforeBoundary = textRenderer.substrByWidth(FormattedText.of(text), skipWidth - 1).string.length
+        var start = text.length
+        StringDecomposer.iterateFormatted(text, beforeBoundary, Style.EMPTY) { index, _, _ ->
+            start = text.offsetByCodePoints(index, 1)
+            false
         }
+        if (start == text.length) return ""
 
-        return text.substring(index)
+        // Replay the formatting up to the first retained glyph, including any reset.
+        return buildString {
+            var index = text.indexOf('§')
+            while (index >= 0 && index + 1 < start) {
+                append(text, index, index + 2)
+                index = text.indexOf('§', index + 2)
+            }
+            append(text, start, text.length)
+        }
     }
 
-    private data class OverlayBackgroundCoords(val left: Int, val top: Int, val right: Int, val bottom: Int)
+    private class OverlayBackgroundCoords(val left: Int, val top: Int, val right: Int, val bottom: Int)
 
     /**
      * Gets the scaled coordinates of the rectangle around overlay text, with some padding.
@@ -802,7 +754,7 @@ class SkbGui {
         )
     }
 
-    private data class OverlayScreenCoords(val left: Int, val top: Int, val right: Int, val bottom: Int)
+    private class OverlayScreenCoords(val left: Int, val top: Int, val right: Int, val bottom: Int)
 
     private fun toScreenCoords(backgroundCoords: OverlayBackgroundCoords): OverlayScreenCoords {
         return OverlayScreenCoords(
@@ -865,7 +817,7 @@ class SkbGui {
         val metrics = getHoveredLineMetrics(frame.font, line, line.text, hitbox.width, line.actions)
         var start = inlineActionsLeft(hitbox.alignment, hitbox.left, hitbox.width, line, metrics)
         for (action in line.actions) {
-            val width = frame.font.width(Component.literal(action.text))
+            val width = frame.font.width(action.text)
             if (hitbox.containsX(mouseX, start, width)) return action
             start += width
         }
@@ -973,6 +925,6 @@ class SkbGui {
             sampleLines.isNotEmpty() -> sampleLines
             else -> emptyList()
         }
-        return linesToUse.maxOfOrNull { textRenderer.width(Component.literal(it)) } ?: 0
+        return linesToUse.maxOfOrNull { textRenderer.width(it) } ?: 0
     }
 }

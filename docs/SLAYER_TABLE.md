@@ -25,10 +25,10 @@
 | Revenant Horror | 27 | 18 | 9 |
 | Tarantula Broodfather | 29 | 19 | 10 |
 | Sven Packmaster | 20 | 9 | 11 |
-| Voidgloom Seraph | 32 | 16 | 16 |
-| Inferno Demonlord | 33 | 23 | 10 |
+| Voidgloom Seraph | 33 | 17 | 16 |
+| Inferno Demonlord | 34 | 24 | 10 |
 | Riftstalker Bloodfiend | 12 | 4 | 8 |
-| **合计** | **153** | **89** | **64** |
+| **合计** | **155** | **91** | **64** |
 
 ## Revenant Horror
 
@@ -180,6 +180,7 @@
 | Zealot Shard | `SHARD_ZEALOT` | BZ | 3,000 |
 | Paragon Shard | `SHARD_PARAGON` | BZ | 1,650,090 |
 | End Stone Idol | `ENDSTONE_IDOL` | BZ | 37,098,175 |
+| Enchanted Book (Big Brain III) | `ENCHANTMENT_BIG_BRAIN_3` | BZ | 12,697,501 |
 
 ## Inferno Demonlord
 
@@ -218,6 +219,7 @@
 | Paragon Shard | `SHARD_PARAGON` | BZ | 1,650,090 |
 | Nether Star | `CORRUPTED_NETHER_STAR` | BZ | 10,111 |
 | Cyclamen Dye | `DYE_CYCLAMEN` | LBIN |  |
+| Enchanted Book (Sharpness VII) | `ENCHANTMENT_SHARPNESS_7` | BZ | 104,574,330 |
 
 ## Riftstalker Bloodfiend
 
@@ -231,7 +233,7 @@
 | Guardian Lucky Block | `GUARDIAN_LUCKY_BLOCK` | BZ | 3,132,032 |
 | McGrubber's Burger | `MCGRUBBER_BURGER` | LBIN |  |
 | Unfanged Vampire Part | `UNFANGED_VAMPIRE_PART` | LBIN |  |
-| Enchanted Book Bundle | `ENCHANTED_BOOK_BUNDLE_THE_ONE` | LBIN |  |
+| Enchanted Book Bundle (The One) | `ENCHANTED_BOOK_BUNDLE_THE_ONE` | LBIN | Rift drop |
 | Hemovibe | `HEMOVIBE` | BZ | 167 |
 | Vampiric Melon | `VAMPIRIC_MELON` | LBIN |  |
 | Sangria Dye | `DYE_SANGRIA` | LBIN |  |

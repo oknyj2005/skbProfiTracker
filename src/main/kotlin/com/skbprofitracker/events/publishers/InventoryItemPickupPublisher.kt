@@ -2,16 +2,26 @@ package com.skbprofitracker.events.publishers
 
 import com.google.gson.JsonParser
 import com.skbprofitracker.SkbMod
-import com.skbprofitracker.capture.ActivityKind
+import com.skbprofitracker.environment.ConnectionState
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
+import com.skbprofitracker.environment.TrackingScopeChanged
+import com.skbprofitracker.capture.PickupJournal.Kind
 import com.skbprofitracker.capture.CaptureBuffer
-import com.skbprofitracker.capture.AddVerdict
-import com.skbprofitracker.capture.MiningConsumableUses
+import com.skbprofitracker.capture.BazaarInventoryContext
+import com.skbprofitracker.capture.BulkSaleSource
+import com.skbprofitracker.capture.CommerceScreens
+import com.skbprofitracker.capture.ForgeClaimTracker
+import com.skbprofitracker.capture.ItemQuantity
+import com.skbprofitracker.capture.ConfirmedConsumableUses
+import com.skbprofitracker.capture.ConsumableClick
 import com.skbprofitracker.capture.RemovalVerdict
+import com.skbprofitracker.capture.NonLootDeliveries
 import com.skbprofitracker.capture.ScanRules
+import com.skbprofitracker.capture.SnapshotBaseline
 import com.skbprofitracker.capture.ScreenKind
 import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.models.ChatEvent
-import com.skbprofitracker.events.models.ClientTickEvent
 import com.skbprofitracker.events.models.GuiClosedEvent
 import com.skbprofitracker.events.models.PlayerInteractEvent
 import com.skbprofitracker.events.models.WorldChangedEvent
@@ -19,22 +29,18 @@ import com.skbprofitracker.items.ItemColors
 import com.skbprofitracker.items.ItemTable
 import com.skbprofitracker.tracker.Activity
 import com.skbprofitracker.tracker.ActivityBucket
-import com.skbprofitracker.tracker.BucketLedger
 import com.skbprofitracker.tracker.CostLedger
 import com.skbprofitracker.capture.PurchaseDelivery
-import com.skbprofitracker.capture.NonLootDeliveries
-import com.skbprofitracker.tracker.SupercraftGuard
 import com.skbprofitracker.utils.ChatUtils.getFormattedString
 import com.skbprofitracker.utils.Debug
 import com.skbprofitracker.utils.ChatUtils.getUnformattedString
 import com.skbprofitracker.utils.CommonUtils
 import com.skbprofitracker.utils.GuiUtils
 import com.skbprofitracker.utils.ItemUtils
-import com.skbprofitracker.utils.WorldUtils
-import com.skbprofitracker.utils.data.BucketData
-import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents
 import com.skbprofitracker.utils.getScreenCompat
-import com.skbprofitracker.utils.data.PersistentDataManager
+import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents
+import net.minecraft.client.gui.screens.Screen
+import net.minecraft.client.gui.screens.inventory.AbstractSignEditScreen
 import net.minecraft.client.gui.screens.inventory.AnvilScreen
 import net.minecraft.client.gui.screens.inventory.BrewingStandScreen
 import net.minecraft.client.gui.screens.inventory.CraftingScreen
@@ -61,72 +67,48 @@ import net.minecraft.world.item.ItemStack
 object InventoryItemPickupPublisher {
     private const val TICKS_INVENTORY_SCAN = 4
     private const val INVENTORY_STABLE_MS = 3_500L
-    private const val REMOVAL_CREDIT_MS = 10_000L
-    private const val PENDING_INCREASE_MS = 1_000L
 
-    // Every uncertain move (held pickups, removal credits, ignored withdrawals) lives here so it
-    // expires in one place and can be replayed with fake time in tools/sim.
-    private val buffer = CaptureBuffer(PENDING_INCREASE_MS, REMOVAL_CREDIT_MS)
-    private val miningConsumableUses = MiningConsumableUses()
+    private class InFlight {
+        val consumables = ConfirmedConsumableUses()
+        val bazaar = BazaarInventoryContext(SCREEN_CLOSE_GRACE_MS)
+    }
+
+    private val inFlight = ConnectionState(::InFlight)
+    private val buffer: CaptureBuffer
+        get() = reconciliation(checkNotNull(TrackingEnvironment.captureScope)).buffer
+
+    private fun reconciliation(scope: TrackingScope) = PickupSettlement.session(scope).reconciliation
 
     private const val AUCTION_FILTER_MS = 5_000L
     private const val NPC_FILTER_MS = 2_000L
     private const val TRADE_FILTER_MS = 2_000L
-    private const val SUPERCRAFT_FILTER_MS = 2_000L
 
     private var tickCounter = 0
-    private var previousInventory: MutableMap<String, Int>? = null
+    private data class InventorySnapshot(val inventory: Map<String, Int>, val container: Map<String, Int>)
 
-    /**
-     * Opening or closing a screen reshuffles stacks between the slots, the cursor and the open
-     * container, and the cursor stack in particular can move twice inside one scan. Re-baseline
-     * on the transition instead of booking whatever the diff happens to look like: picking a
-     * stack up onto the cursor and closing the screen used to count it a second time.
-     */
+    private val baseline = SnapshotBaseline<InventorySnapshot>()
+
     /** Item names the table did not know about, so a miss is logged once, not 5x a second. */
     private val unseenNames = mutableSetOf<String>()
 
     /** Gear churn can produce hundreds of one-off names; a sample is enough to notice gaps. */
     private var unseenLogged = 0
     private const val UNSEEN_LOG_LIMIT = 40
-    private var lastScreenOpen = false
+    private var lastScreen: Screen? = null
     private var wasInSackGui = false
     private var lastSackScreenClosedMs = 0L
     private var lastHandSackUseMs = 0L
 
     /** When any menu was last closed; used to drop the slot rewrite that follows it. */
+    private var lastClosedWasStash = false
     private var lastScreenClosedMs = 0L
+    private var lastCraftClosedMs = 0L
 
-    /**
-     * Items that showed up in the inventory while a menu was open but no container slot lost them
-     * in the same scan.
-     *
-     * Hypixel refreshes the menu a beat after the click, so the slot empties one scan later. Booking
-     * straight away would count forge claims and sack withdrawals as loot; dropping them outright
-     * would lose real drops that land while the player has a menu open (a boss dying to someone
-     * else, for example). Holding them for [PENDING_INCREASE_MS] does both: a late container
-     * decrease explains the increase, otherwise it is booked.
-     */
-
-    /**
-     * Crafting, smelting and the other "turn A into B" screens do not produce loot: the inputs
-     * come out of the inventory and the result comes back into it, so the diff would read as a
-     * brand new item. Hypixel's recipe book also delivers the result straight into the
-     * inventory without ever touching a container slot, which the container offset cannot see.
-     */
-    /**
-     * Buying an auction hands the item straight to the inventory in the Hub, which the scan
-     * cannot tell apart from loot. Both halves of the trade are printed, so they are enough to
-     * fence the item off for a few seconds.
-     */
     private val SACK_GRAB = Regex("grab x([\\d,]+) (.+?) from sacks!")
-    private const val SACK_SCREEN_COOLDOWN_MS = 5_000L
-
-    /** A mining pickup this soon after closing a menu is the menu handing items back. */
     private const val SCREEN_CLOSE_GRACE_MS = 1_500L
 
     private val CONVERSION_SCREEN_NAMES = listOf(
-        "crafting", "anvil", "enchant", "brewing", "forge",
+        "crafting", "anvil", "enchant", "brewing", "reforge",
         "工作台", "合成", "铁砧", "附魔", "酿造", "锻造"
     )
 
@@ -138,58 +120,68 @@ object InventoryItemPickupPublisher {
         "skyblock menu", "skyblock 菜单", "skyblock选单",
         "fast travel", "skyblock leveling", "collections"
     )
-    private var previousContainer: MutableMap<String, Int>? = null
     private var isInventoryLoaded = false
     private var lastFingerprint: String? = null
     private var fingerprintStableSince: Long? = null
 
 
-    internal val nonLootDeliveries = NonLootDeliveries()
-
-    private data class InventoryGain(
-        val key: String,
-        var amount: Int,
-        val at: Long,
-        val target: ActivityBucket.PickupTarget?,
-    )
-
-    private val pendingGains = ArrayDeque<InventoryGain>()
     private var lastMarketClosedMs = 0L
+    private var bazaarSignActive = false
     private var lastAuctionGuiClosedMs = 0L
     private var lastAuctionMessageMs = 0L
     private var lastNpcMessageMs = 0L
     private var lastTradeMs = 0L
-    private var lastSupercraftMs = 0L
 
 
     fun init() {
-        EventBus.subscribe(ClientTickEvent::class) { onClientTick() }
-        EventBus.subscribe(WorldChangedEvent::class) { resetInventoryState() }
-        EventBus.subscribe(GuiClosedEvent::class) { onGuiClosed(it.guiName) }
-        EventBus.subscribe(ChatEvent::class) { onChat(it.unformattedText) }
-        EventBus.subscribe(PlayerInteractEvent::class) { onPlayerInteract(it) }
-        ClientPlayConnectionEvents.DISCONNECT.register { _, _ ->
-            recentCredits.clear()
-            pendingGains.clear()
-            nonLootDeliveries.clear()
+        SlayerDropPublisher.wearingHelmet = {
+            val head = SkbMod.mc.player?.getItemBySlot(EquipmentSlot.HEAD)
+            head == null || (!head.isEmpty && (ItemUtils.readSkyblockItemData(head)?.id == "HIGH_CLASS_ARCHFIEND_HELMET" ||
+                head.hoverName.getUnformattedString().trim() == "High Class Archfiend Helmet"))
+        }
+        EventBus.subscribe(WorldChangedEvent::class) { resetInventoryBaseline() }
+        EventBus.subscribeCapture(GuiClosedEvent::class, ::onGuiClosed)
+        ScreenEvents.AFTER_INIT.register { _, screen, _, _ ->
+            if (TrackingEnvironment.captureScope != null && screen is AbstractSignEditScreen && !bazaarSignActive) {
+                bazaarSignActive = inFlight.get(TrackingEnvironment.captureScope)?.bazaar
+                    ?.justClosed(System.currentTimeMillis()) == true
+            }
+        }
+        EventBus.subscribeCapture(ChatEvent::class) { onChat(it.unformattedText) }
+        EventBus.subscribeCapture(PlayerInteractEvent::class) { onPlayerInteract(it) }
+        EventBus.subscribe(TrackingScopeChanged::class) {
+            inFlight.clear()
             lastMarketClosedMs = 0L
-            resetInventoryState()
+            lastAuctionGuiClosedMs = 0L
+            lastAuctionMessageMs = 0L
+            lastNpcMessageMs = 0L
+            lastTradeMs = 0L
+            lastScreenClosedMs = 0L
+            tickCounter = TICKS_INVENTORY_SCAN
+            resetInventoryBaseline()
         }
     }
 
+    private val click = ConsumableClick()
+
+    fun beginItemUse() = click.begin()
+    fun endItemUse() = click.end()
+
     private fun onPlayerInteract(event: PlayerInteractEvent) {
-        if (SkbMod.mc.getScreenCompat() != null || !WorldUtils.isInSkyblock()) return
+        if (ActivityBucket.isPaused || SkbMod.mc.getScreenCompat() != null || !TrackingEnvironment.checkCapture()) return
         val inventory = SkbMod.mc.player?.inventory ?: return
         val slot = if (event.isMainHand) inventory.selectedSlot else Inventory.SLOT_OFFHAND
         val stack = inventory.getItem(slot)
         val key = getEntryFromStack(stack)?.key ?: return
-        if (!CostLedger.isMiningConsumable(key)) return
-        miningConsumableUses.attempt(slot, key, stack.count, System.nanoTime() / 1_000_000L)
-        if (Debug.verbose) Debug.trace("[mining use] attempted $key x${stack.count} in slot $slot")
+        if (!CostLedger.isTrackedConsumable(key)) return
+        val scope = TrackingEnvironment.captureScope ?: return
+        if (!click.claim(event.isMainHand)) return
+        inFlight.forScope(scope).consumables.attempt(slot, key, stack.count, System.nanoTime() / 1_000_000L)
+        if (Debug.verbose) Debug.trace("[consumable] attempted $key x${stack.count} in slot $slot")
     }
 
     fun onHandSackUse() {
-        if (SkbMod.mc.getScreenCompat() != null || !WorldUtils.isInSkyblock()) return
+        if (SkbMod.mc.getScreenCompat() != null || !TrackingEnvironment.checkCapture()) return
         val stack = SkbMod.mc.player?.mainHandItem ?: return
         if (!stack.isEmpty && stack.hoverName.getUnformattedString().contains("sack", ignoreCase = true)) {
             lastHandSackUseMs = System.currentTimeMillis()
@@ -202,7 +194,60 @@ object InventoryItemPickupPublisher {
         return player.containerMenu.takeIf { it.containerId == containerId }
     }
 
-    fun hasPendingConsumableUses(): Boolean = miningConsumableUses.hasPendingUses()
+    fun onBeforeContainerClick(containerId: Int, slotId: Int) {
+        if (containerId == 0 || slotId < 0 || !SkbMod.mc.isSameThread || !GuiUtils.isInChest()) return
+        val scope = TrackingEnvironment.captureScope ?: return
+        val title = GuiUtils.getCurrentChestName() ?: return
+        val bazaar = CommerceScreens.isBazaarTitle(title)
+        if (!bazaar && !ForgeClaimTracker.isForgeScreenTitle(title)) {
+            val slot = playerMenu(containerId)?.slots?.getOrNull(slotId) ?: return
+            if (slot.container !== SkbMod.mc.player?.inventory && !slot.item.isEmpty && !GuiUtils.isInSacksGui() &&
+                !CommerceScreens.isStashTitle(title) && !CommerceScreens.isAuctionTitle(title) && !isConversionScreen(GuiUtils.getBlockingScreen(), title) && !isMenuScreen(title)) {
+                detectInventoryChanges()
+                val key = getEntryFromStack(slot.item, false)?.key ?: return
+                PickupSettlement.session(scope).containers.click(containerId, slotId, key, slot.item.count, System.currentTimeMillis())
+            }
+            return
+        }
+        CommonUtils.runWithCatching("Failed to observe a Bazaar or Forge click") {
+            val player = SkbMod.mc.player ?: return@runWithCatching
+            val slot = playerMenu(containerId)?.slots?.getOrNull(slotId) ?: return@runWithCatching
+            if (slot.container === player.inventory || slot.item.isEmpty) return@runWithCatching
+            val stack = slot.item
+            val now = System.currentTimeMillis()
+            val name = stack.hoverName.getUnformattedString().trim().removeSuffix("!")
+            if (bazaar) {
+                val source = when (name.lowercase()) {
+                    "sell sacks now" -> BulkSaleSource.SACK
+                    "sell inventory now" -> BulkSaleSource.INVENTORY
+                    else -> null
+                }
+                if (source != null) reconciliation(scope).noteBulkSelection(source, now)
+                return@runWithCatching
+            }
+            val forge = PickupSettlement.session(scope).forge
+            if (ForgeClaimTracker.isConfirmTitle(title)) {
+                if (name.equals("Confirm", ignoreCase = true) || name.equals("Confirm Process", ignoreCase = true)) {
+                    forge.noteProcessConfirmed(now)
+                }
+                return@runWithCatching
+            }
+            if (!ForgeClaimTracker.isForgeMainTitle(title)) return@runWithCatching
+            val entry = getEntryFromStack(stack, learnColors = false) ?: return@runWithCatching
+            val (key, count) = forge.onSlotClick(
+                containerId, slotId, title, true, entry.key, stack.count, ItemUtils.getUnformattedLoreLines(stack), now,
+            ) ?: return@runWithCatching
+            PickupSettlement.session(scope).invalidateStash()
+            reconciliation(scope).deliveries.record(setOf(key), count, now, canEnterSack = true, origin = "forge")
+            reconciliation(scope).journal.add(Kind.PENDING, key, count.toLong(), detail = "pending Forge slot $slotId")
+            Debug.decision("[forge] claim ${count}x $key (slot $slotId)")
+        }
+    }
+
+    internal fun isBazaarSignOpen(): Boolean = bazaarSignActive && SkbMod.mc.getScreenCompat() is AbstractSignEditScreen
+
+    fun hasPendingConsumableUses(): Boolean =
+        inFlight.get(TrackingEnvironment.captureScope)?.consumables?.hasPendingUses() == true
 
     fun onPlayerMenuSlot(containerId: Int, slot: Int, stack: ItemStack) {
         if (!hasPendingConsumableUses()) return
@@ -212,7 +257,7 @@ object InventoryItemPickupPublisher {
     }
 
     fun onPlayerMenuContents(containerId: Int, stacks: List<ItemStack>) {
-        if (!hasPendingConsumableUses()) return
+        val miningConsumableUses = inFlight.get(TrackingEnvironment.captureScope)?.consumables ?: return
         val inventory = SkbMod.mc.player?.inventory ?: return
         val menu = playerMenu(containerId) ?: return
         for (slot in miningConsumableUses.slots()) {
@@ -222,13 +267,14 @@ object InventoryItemPickupPublisher {
     }
 
     fun onHandStackMoved(offhandSwap: Boolean) {
-        if (!hasPendingConsumableUses()) return
+        if (!SkbMod.mc.isSameThread || !hasPendingConsumableUses() || !TrackingEnvironment.checkCapture()) return
         val inventory = SkbMod.mc.player?.inventory ?: return
         cancelPendingUse(inventory.selectedSlot)
         if (offhandSwap) cancelPendingUse(Inventory.SLOT_OFFHAND)
     }
 
     fun onContainerClick(containerId: Int, clickedSlot: Int, changedSlots: IntArray, swapSlot: Int) {
+        if (!SkbMod.mc.isSameThread || !hasPendingConsumableUses() || !TrackingEnvironment.checkCapture()) return
         val inventory = SkbMod.mc.player?.inventory ?: return
         val menu = playerMenu(containerId) ?: return
         fun cancelMenuSlot(index: Int) {
@@ -241,125 +287,208 @@ object InventoryItemPickupPublisher {
     }
 
     private fun cancelPendingUse(slot: Int) {
-        if (miningConsumableUses.cancel(slot) && Debug.verbose) {
-            Debug.trace("[mining use] cancelled by a manual move in slot $slot")
+        val consumables = inFlight.get(TrackingEnvironment.captureScope)?.consumables ?: return
+        if (consumables.cancel(slot) && Debug.verbose) {
+            Debug.trace("[consumable] cancelled by a manual move in slot $slot")
         }
     }
 
     fun onPlayerInventorySlot(slot: Int, stack: ItemStack) {
-        if (!miningConsumableUses.hasPendingUse(slot)) return
-        CommonUtils.runWithCatching("Failed to confirm mining consumable use") {
+        val consumables = inFlight.get(TrackingEnvironment.captureScope)?.consumables ?: return
+        if (!consumables.hasPendingUse(slot)) return
+        CommonUtils.runWithCatching("Failed to confirm consumable use") {
             val key = getEntryFromStack(stack)?.key
             val count = if (stack.isEmpty) 0 else stack.count
-            val used = miningConsumableUses.serverUpdate(slot, key, count, System.nanoTime() / 1_000_000L)
-            if (Debug.verbose) Debug.trace("[mining use] server slot $slot: ${key ?: "empty"} x$count, confirmed=$used")
-            if (used != null) CostLedger.onMiningConsumableUsed(used.first, used.second)
+            val used = consumables.serverUpdate(slot, key, count, System.nanoTime() / 1_000_000L)
+            if (Debug.verbose) Debug.trace("[consumable] server slot $slot: ${key ?: "empty"} x$count, confirmed=$used")
+            if (used != null) CostLedger.onConsumableUsed(used.first, used.second)
         }
     }
 
-    private fun onClientTick() {
+    internal fun onCaptureUnavailable() {
+        if (baseline.initialized || lastFingerprint != null) resetInventoryBaseline()
+    }
+
+    internal fun scanTick(): Boolean {
         tickCounter++
-        if (tickCounter < TICKS_INVENTORY_SCAN) return
+        if (tickCounter < TICKS_INVENTORY_SCAN) return false
         tickCounter = 0
 
+        var scanned = false
         CommonUtils.runWithCatching("Failed to detect inventory changes") {
-            val now = System.currentTimeMillis()
-            flushInventoryGains(now)
             detectInventoryChanges()
-            nonLootDeliveries.prune(now)
+            scanned = true
         }
+        return scanned
     }
 
-    private fun onGuiClosed(guiName: String) {
+    private fun onGuiClosed(event: GuiClosedEvent) {
+        if (event.guiName == "Chat") return
         val now = System.currentTimeMillis()
-        val marketClosing = isBazaarChestName(guiName) || isAuctionChestName(guiName)
-        val sackClosing = guiName.contains("sack", ignoreCase = true)
+        val guiName = event.guiName
+        if (isCraftingTitle(guiName)) lastCraftClosedMs = now
+        val bazaarClosing = CommerceScreens.isBazaarTitle(guiName) || (event.signEditor && bazaarSignActive)
+        val auctionClosing = CommerceScreens.isAuctionTitle(guiName)
+        val marketClosing = bazaarClosing || auctionClosing
+        val forgeClosing = ForgeClaimTracker.isForgeScreenTitle(guiName)
+        val sackClosing = !marketClosing && !forgeClosing && !CommerceScreens.isStashTitle(guiName) &&
+            guiName.contains("sack", ignoreCase = true)
+        if (bazaarClosing) TrackingEnvironment.captureScope?.let { inFlight.forScope(it).bazaar.onClose(now) }
+        if (forgeClosing) PickupSettlement.current()?.forge?.onClosed(now)
         if (marketClosing) lastMarketClosedMs = now
-        if (isAuctionChestName(guiName)) lastAuctionGuiClosedMs = now
+        if (auctionClosing) lastAuctionGuiClosedMs = now
         if (sackClosing) lastSackScreenClosedMs = now
+        lastClosedWasStash = CommerceScreens.isStashTitle(guiName)
+        lastScreenClosedMs = now
 
         // Actualize the baseline right after closing a container, so items taken out of a
         // chest are not counted on the next tick.
         CommonUtils.runWithCatching("Failed to detect inventory changes") {
-            flushInventoryGains(now)
-            detectInventoryChanges(marketClosing = marketClosing, sackClosing = sackClosing)
+            detectInventoryChangesAt(now, marketClosing = marketClosing, sackClosing = sackClosing)
+            PickupSettlement.current()?.settleInventory(now)
         }
+        if (event.signEditor) bazaarSignActive = false
     }
 
     private fun onChat(message: String) {
+        val scope = TrackingEnvironment.captureScope ?: return
         val now = System.currentTimeMillis()
-        SupercraftGuard.onChat(message)
+        inFlight.forScope(scope).bazaar.onChat(message, now)
+        val settlement = PickupSettlement.session(scope)
+        val reconciliation = settlement.reconciliation
+        val trimmed = message.trim()
+        if (isInventoryLoaded && trimmed.startsWith("You picked up ") && " stash!" in trimmed) {
+            // Flush any inventory slots delivered since the last 4-tick scan using the same timestamp,
+            // so lateStash/matchStash cannot drift across a millisecond boundary.
+            CommonUtils.runWithCatching("Failed to detect inventory changes") {
+                detectInventoryChangesAt(now)
+            }
+        }
+        settlement.onStashChat(trimmed, now)
+        if (message.startsWith("You don't have enough inventory space") || message.startsWith("Your inventory is full")) {
+            reconciliation.deliveries.resolveClaim(null, false, now)?.let(settlement.forge::releaseFailed)
+        }
+        ItemQuantity.craft(message)?.let { craft ->
+            settlement.invalidateStash()
+            val keys = ItemTable.getChatKeys(craft.name)
+            reconciliation.noteCraft(keys, craft.amount, keys.singleOrNull()?.let(::compactionRecipe), now)
+        }
+        ItemQuantity.sale(message)?.let { sale ->
+            ItemTable.getChatKeys(sale.name).singleOrNull()?.let { reconciliation.noteSale(it, sale.amount, now) }
+        }
+        ItemQuantity.bulkSale(message)?.let { reconciliation.noteBulkSale(it, now) }
         when {
             message.startsWith("You bought") || message.startsWith("You sold") -> lastNpcMessageMs = now
             message.startsWith("You traded with") || message.contains("Trade completed") -> lastTradeMs = now
-            message.startsWith("You Supercrafted") -> lastSupercraftMs = now
             message.contains("Auction") -> lastAuctionMessageMs = now
         }
 
-        if (WorldUtils.isInSkyblock()) PurchaseDelivery.parse(message)?.let { delivery ->
+        PurchaseDelivery.parse(message)?.let { delivery ->
+            val bazaar = message.startsWith("[Bazaar]")
+            settlement.invalidateStash(keepPickupName = bazaar)
             val keys = ItemTable.getChatKeys(delivery.name)
-            nonLootDeliveries.record(keys, delivery.amount, now, delivery.canEnterSack)
+            val id = reconciliation.deliveries.record(keys, delivery.amount, now, delivery.canEnterSack,
+                sackOnly = delivery.sackOnly, origin = if (bazaar) "bazaar delivery" else "purchase")
+            if (bazaar) keys.singleOrNull()?.let { settlement.latePurchase(it, id, now, delivery.sackOnly) }
             Debug.decision("[purchase] delivery ${delivery.amount}x ${delivery.name} -> $keys")
         }
 
         // SkyHanni (and the Sacks GUI) hand sack contents straight into the inventory, so the
-        // scan sees a plain increase. Register a removal credit so the increase is cancelled.
+        // scan and the signed Sack report describe the same withdrawal.
         SACK_GRAB.find(message)?.let { match ->
             val amount = match.groupValues[1].replace(",", "").toIntOrNull() ?: 0
             val entry = ItemTable.get(match.groupValues[2].trim())
             if (entry != null && amount > 0) {
-                addPendingRemoval(entry.key, amount)
+                buffer.notePendingWithdrawal(entry.key, amount, now)
+                buffer.noteSkipped(entry.key, amount, now)
                 if (Debug.enabled) Debug.log("[sacks] grab ${entry.key} -$amount")
             }
         }
     }
 
-    private fun detectInventoryChanges(marketClosing: Boolean = false, sackClosing: Boolean = false) {
-        if (!WorldUtils.isInSkyblock()) {
-            resetInventoryState()
-            return
-        }
+    private fun detectInventoryChanges(marketClosing: Boolean = false, sackClosing: Boolean = false) =
+        detectInventoryChangesAt(System.currentTimeMillis(), marketClosing, sackClosing)
 
+    private fun detectInventoryChangesAt(now: Long, marketClosing: Boolean = false, sackClosing: Boolean = false) {
+        val scope = TrackingEnvironment.captureScope ?: return
         if (!isInventoryLoaded) {
             updateInventoryLoadedState()
             return
         }
 
-        val now = System.currentTimeMillis()
-        val currentInventory = collectInventory()
-        val currentContainer = collectContainer()
+        ScreenContext(scope, now, marketClosing, sackClosing).scan(scope, now)
+    }
 
-        val screenOpen = SkbMod.mc.getScreenCompat() != null
-        val inSackGui = screenOpen && GuiUtils.isInSacksGui()
+    // Snapshot once. Close windows only protect the gap before another screen opens.
+    private class ScreenContext(scope: TrackingScope, now: Long, marketClosing: Boolean, sackClosing: Boolean) {
+        val screen = GuiUtils.getBlockingScreen()
+        val screenTitle = GuiUtils.getCurrentChestName(screen)
+        val screenOpen = screen != null
+        val forgeMainOpen = ForgeClaimTracker.isForgeMainTitle(screenTitle)
+        val forgeOpen = ForgeClaimTracker.isForgeScreenTitle(screenTitle)
+        private val flight = inFlight.forScope(scope)
+        val settlement = PickupSettlement.session(scope)
+        val forgeJustClosed = !screenOpen && settlement.forge.justClosed(now)
+        val forgeConsumptionClosing = forgeJustClosed && settlement.forge.processJustConfirmed(now) &&
+            now - lastScreenClosedMs < SCREEN_CLOSE_GRACE_MS
+        val bazaarOpen = CommerceScreens.isBazaarTitle(screenTitle) || (bazaarSignActive && screen is AbstractSignEditScreen)
+        val marketOpen = bazaarOpen || screenTitle?.let(CommerceScreens::isAuctionTitle) == true
+        val stashOpen = !marketOpen && CommerceScreens.isStashTitle(screenTitle)
+        val inSackGui = screenOpen && !marketOpen && !stashOpen && !forgeOpen && GuiUtils.isInSacksGui(screenTitle)
+        val bazaarInventory = (bazaarOpen || !screenOpen) && flight.bazaar.protectsInventory(bazaarOpen, now)
         val leavingSackGui = (wasInSackGui || sackClosing) && !inSackGui
-        val screenChanged = screenOpen != lastScreenOpen
-        if (leavingSackGui) lastSackScreenClosedMs = now
-        if (screenChanged && !screenOpen) lastScreenClosedMs = now
-        wasInSackGui = inSackGui
-        lastScreenOpen = screenOpen
-
-        val previousInv = previousInventory
-        if (previousInv == null) {
-            previousInventory = currentInventory
-            previousContainer = currentContainer
-            return
-        }
-
-        val screenTitle = GuiUtils.getCurrentChestName()
+        val screenChanged = screen !== lastScreen
+        val screenToggled = screenOpen != (lastScreen != null)
         val excavatorOpen = FossilExcavation.isOpen(screenTitle)
-        val excavatorJustClosed = FossilExcavation.justClosed(now)
-        val bazaarOpen = screenTitle?.let(::isBazaarChestName) == true
-        val marketOpen = bazaarOpen || screenTitle?.let(::isAuctionChestName) == true
-        val marketJustClosed = marketClosing || now - lastMarketClosedMs < SCREEN_CLOSE_GRACE_MS
-        val conversionOpen = isConversionScreen()
-        val menuOpen = isMenuScreen()
+        val excavatorJustClosed = !screenOpen && FossilExcavation.justClosed(now)
+        val marketJustClosed = marketClosing || now - lastMarketClosedMs < NonLootDeliveries.TRANSACTION_MS
+        val marketInventory = marketOpen || (!screenOpen && (marketJustClosed || bazaarInventory))
+        val conversionOpen = isConversionScreen(screen, screenTitle)
+        val menuOpen = isMenuScreen(screenTitle)
         val screenKind = when {
             inSackGui -> ScreenKind.SACK
-            conversionOpen || excavatorOpen -> ScreenKind.CONVERSION
-            GuiUtils.isInChest() -> ScreenKind.CONTAINER
+            bazaarOpen -> ScreenKind.BAZAAR
+            conversionOpen || excavatorOpen || forgeOpen || forgeConsumptionClosing -> ScreenKind.CONVERSION
+            GuiUtils.isInChest(screen) -> ScreenKind.CONTAINER
             screenOpen -> ScreenKind.CUSTOM_MENU
             else -> ScreenKind.NONE
         }
+        val storage = (screenKind == ScreenKind.CONTAINER || screen is InventoryScreen) && !stashOpen && !marketOpen && !menuOpen
+        val skipPickup = shouldSkipPickup(now, screenTitle, inSackGui)
+        val includeCursor = !forgeOpen && !forgeJustClosed && !marketOpen && !bazaarInventory
+        val stashScreen = stashOpen || (!screenOpen && lastClosedWasStash &&
+            (screenChanged || now - lastScreenClosedMs < SCREEN_CLOSE_GRACE_MS))
+        val craftingInventory = !marketInventory && (screen is CraftingScreen || isCraftingTitle(screenTitle) ||
+            (!screenOpen && now - lastCraftClosedMs < SCREEN_CLOSE_GRACE_MS))
+    }
+
+    private fun ScreenContext.scan(scope: TrackingScope, now: Long) {
+        val stacks = ScanStacks(baseline.initialized)
+        val currentInventory = collectInventory(stacks, includeCursor)
+        stacks.materialPage = stashOpen && screenTitle?.contains("Material Stash", ignoreCase = true) == true
+        val currentContainer = collectContainer(stacks, screen)
+
+        if (leavingSackGui) lastSackScreenClosedMs = now
+        if (screenOpen && !stashOpen) lastClosedWasStash = false
+        if (screenChanged && !screenOpen) lastScreenClosedMs = now
+        wasInSackGui = inSackGui
+        lastScreen = screen
+
+        // Advance first so a failing scan cannot book the same difference twice.
+        val (previousInv, previousContainer) =
+            baseline.advance(InventorySnapshot(currentInventory, currentContainer)) ?: return
+
+        if (forgeMainOpen && !screenChanged) {
+            for ((key, count) in previousContainer) {
+                val removed = count - (currentContainer[key] ?: 0)
+                if (removed > 0) settlement.reconciliation.deliveries.confirmRemovedClaims(key, removed, now)
+            }
+        }
+        if (screenChanged && bazaarOpen) settlement.beginBazaar(now)
+        if (!bazaarOpen && !marketJustClosed && !bazaarInventory) settlement.endBazaar()
+        if (screenChanged && (marketOpen || forgeOpen || excavatorOpen || conversionOpen)) settlement.invalidateStash()
+        if (storage && !screenChanged) settlement.containers.unchangedScan(previousInv, currentInventory, currentContainer, now)
+        settlement.containers.scan(if (storage) screenTitle ?: "container" else null, screenChanged, currentContainer, now)
         val removalVerdict = ScanRules.removalVerdict(
             screenKind,
             msSinceSackClosed = now - lastSackScreenClosedMs,
@@ -367,85 +496,88 @@ object InventoryItemPickupPublisher {
             leavingSackGui = leavingSackGui,
         )
 
-        try {
-            // Observe transfers before rebuilding the baseline, including direct menu switches.
-            if (removalVerdict == RemovalVerdict.DEPOSIT || (!screenChanged && !menuOpen)) {
-                recordInventoryRemovals(previousInv, currentInventory, removalVerdict, screenTitle, leavingSackGui, now)
+        // A compactor may update its inputs one inventory scan before the output.
+        // Exclude deposits into this page and never treat an unexplained menu loss
+        // as a general removal credit against a future same-key pickup.
+        if (storage && removalVerdict == RemovalVerdict.IGNORE) {
+            for ((key, count) in previousInv) {
+                val lost = count - (currentInventory[key] ?: 0)
+                if (lost <= 0 || !ItemTable.isCompactionParent(key)) continue
+                val stored = if (screenChanged) 0 else
+                    ((currentContainer[key] ?: 0) - (previousContainer[key] ?: 0)).coerceAtLeast(0)
+                if (lost > stored) buffer.addRemoval(key, lost - stored, now, compactionOnly = true)
             }
-            if (screenChanged) {
-                if (marketOpen || marketJustClosed || excavatorOpen || excavatorJustClosed) {
-                    for ((key, currentTotal) in currentInventory) {
-                        val increase = currentTotal - (previousInv[key] ?: 0)
-                        if (increase > 0) pendingGains.addLast(InventoryGain(key, increase, now, null))
-                    }
-                }
-                return
-            }
-            if (conversionOpen || menuOpen) return
-
-            // Each lost unit can explain one increase, including a hold from the previous scan.
-            val remainingContainerLosses = HashMap<String, Int>()
-            for ((key, previousCount) in previousContainer.orEmpty()) {
-                val lost = previousCount - (currentContainer[key] ?: 0)
-                val remaining = buffer.remainingContainerDecrease(key, lost)
-                if (remaining > 0) remainingContainerLosses[key] = remaining
-            }
-
-            for ((key, currentTotal) in currentInventory) {
-                val previousTotal = previousInv[key] ?: 0
-                if (currentTotal <= previousTotal) continue
-
-                val increase = currentTotal - previousTotal
-                val containerDecrease = remainingContainerLosses[key] ?: 0
-                val movedBetweenInventoryAndContainer =
-                    if (excavatorOpen) 0 else ScanRules.containerExplained(increase, containerDecrease)
-                var pickupAmount = increase - movedBetweenInventoryAndContainer
-                if (pickupAmount <= 0) continue
-
-                if (marketOpen || marketJustClosed || excavatorOpen) {
-                    // The excavator delivers rewards straight to inventory or sacks. A slot
-                    // update can precede the reward chat; let it consume the eventual receipt.
-                    val unexplained = if (excavatorOpen) pickupAmount else applyRemovalCredit(key, pickupAmount)
-                    if (unexplained > 0) {
-                        val canCredit = !excavatorOpen && (bazaarOpen || (!marketOpen && !shouldSkipPickup()))
-                        val target = if (canCredit) pickupTarget(now) else null
-                        pendingGains.addLast(InventoryGain(key, unexplained, now, target))
-                    }
-                    continue
-                }
-
-                val verdict = ScanRules.addVerdict(
-                    activity = if (ActivityBucket.current == Activity.MINING) ActivityKind.MINING else ActivityKind.SLAYER,
-                    screenOpen = screenOpen,
-                    sackScreenOpen = inSackGui,
-                    msSinceScreenClosed = now - lastScreenClosedMs,
-                    msSinceSackClosed = now - lastSackScreenClosedMs,
-                    screenCloseGraceMs = SCREEN_CLOSE_GRACE_MS,
-                    sackCooldownMs = SACK_SCREEN_COOLDOWN_MS,
-                )
-                if (verdict == AddVerdict.WITHDRAWAL) buffer.noteSkipped(key, pickupAmount)
-                if (verdict != AddVerdict.CREDIT) {
-                    if (Debug.enabled) Debug.log("[scan] $verdict +$pickupAmount $key title=${screenTitle ?: "-"}")
-                    if (verdict == AddVerdict.HOLD) addPendingIncrease(key, pickupAmount, now)
-                    if (verdict == AddVerdict.JUST_CLOSED && excavatorJustClosed) {
-                        pendingGains.addLast(InventoryGain(key, pickupAmount, now, null))
-                    }
-                    continue
-                }
-
-                pickupAmount = applyRemovalCredit(key, pickupAmount)
-                if (pickupAmount <= 0) continue
-
-                onItemPickedUp(key, pickupAmount, now)
-            }
-
-            flushPendingIncreases(now)
-        } finally {
-            // Always advance the baseline: if anything throws half way through, keeping the
-            // old snapshot would make the next scan book the same removal a second time.
-            previousInventory = currentInventory
-            previousContainer = currentContainer
         }
+        // Observe transfers before rebuilding the baseline, including direct menu switches.
+        if (removalVerdict == RemovalVerdict.DEPOSIT || (!menuOpen && (!screenToggled || forgeConsumptionClosing || forgeOpen || marketInventory))) {
+            recordInventoryRemovals(
+                previousInv, currentInventory, removalVerdict, screenTitle, leavingSackGui, now,
+                cancelMenuGains = forgeOpen || forgeJustClosed || marketInventory,
+                bazaarInventory = bazaarInventory,
+                craftingInventory = craftingInventory,
+            )
+        }
+        if (stashOpen) settlement.observeStash(currentContainer, now, screenChanged, stacks.measured,
+            stacks.pageControl || stashPages.containsMatchIn(screenTitle.orEmpty()))
+        if (stashScreen && !marketInventory && !forgeOpen && !excavatorOpen && !conversionOpen) {
+            val target = if (skipPickup) null else pickupTarget(scope, now)
+            // The stash menu and chat report the same move. Match its quantity exactly once.
+            for ((key, total) in currentInventory) {
+                val increase = total - (previousInv[key] ?: 0)
+                if (increase > 0) {
+                    settlement.reconciliation.journal.add(Kind.INVENTORY, key, increase.toLong(), detail = "stash")
+                    settlement.queueInventory(key, increase, now, target, stashScreen = true, matchRemovals = true)
+                }
+            }
+            return
+        }
+        if (screenToggled && !storage && !inSackGui && !leavingSackGui && screenOpen && !bazaarOpen && !forgeOpen) {
+            val deliveryScreen = marketInventory || excavatorOpen || excavatorJustClosed || forgeOpen || stashOpen || forgeJustClosed
+            if (!inSackGui && deliveryScreen) {
+                for ((key, currentTotal) in currentInventory) {
+                    val increase = currentTotal - (previousInv[key] ?: 0)
+                    if (increase > 0) settlement.queueInventory(key, increase, now, null)
+                }
+            }
+            return
+        }
+        if (conversionOpen || menuOpen) return
+
+        for ((key, currentTotal) in currentInventory) {
+            val previousTotal = previousInv[key] ?: 0
+            if (currentTotal <= previousTotal) continue
+
+            val pickupAmount = currentTotal - previousTotal
+            settlement.reconciliation.journal.add(Kind.INVENTORY, key, pickupAmount.toLong(), detail = screenTitle)
+            if (!storage && (inSackGui || leavingSackGui || (!screenOpen && now - lastSackScreenClosedMs in 0..600L))) {
+                settlement.queueSackCandidate(key, pickupAmount, now, pickupTarget(scope, now))
+                continue
+            }
+
+            val delayedForgeClaim = !screenOpen && forgeJustClosed && settlement.reconciliation.deliveries.hasInventoryReceipt(key, now)
+            if (forgeOpen || excavatorOpen || stashOpen || delayedForgeClaim || marketInventory) {
+                // The excavator delivers rewards straight to inventory or sacks. A slot
+                // update can precede the reward chat; let it consume the eventual receipt.
+                val unexplained = if (excavatorOpen || forgeOpen || delayedForgeClaim || bazaarInventory) pickupAmount
+                    else buffer.takeCredit(key, pickupAmount, now, ::compactionRecipe)
+                if (unexplained > 0) {
+                    val canCredit = !excavatorOpen && !stashOpen && !skipPickup
+                    val target = if (canCredit) pickupTarget(scope, now) else null
+                    if (bazaarInventory && !delayedForgeClaim) {
+                        val parent = compactionRecipe(key)?.first
+                        val decrease = if (parent == null) 0 else (previousInv[parent] ?: 0) - (currentInventory[parent] ?: 0)
+                        settlement.queueTransaction(key, unexplained, now, target, true, decrease)
+                    } else settlement.queueTransaction(key, unexplained, now, target, false)
+                }
+                continue
+            }
+
+            if (screenOpen && !storage && ActivityBucket.current == Activity.MINING) continue
+            val parent = compactionRecipe(key)?.first
+            val decrease = if (parent == null) 0 else (previousInv[parent] ?: 0) - (currentInventory[parent] ?: 0)
+            onItemPickedUp(key, pickupAmount, now, decrease)
+        }
+
     }
 
     private fun recordInventoryRemovals(
@@ -455,11 +587,24 @@ object InventoryItemPickupPublisher {
         screenTitle: String?,
         leavingSackGui: Boolean,
         now: Long,
+        cancelMenuGains: Boolean,
+        bazaarInventory: Boolean = false,
+        craftingInventory: Boolean = false,
     ) {
+        val scope = TrackingEnvironment.captureScope ?: return
+        val settlement = PickupSettlement.session(scope)
+        val nonLootDeliveries = settlement.reconciliation.deliveries
         for ((key, previousTotal) in previousInventory) {
             val removed = previousTotal - (currentInventory[key] ?: 0)
             if (removed <= 0) continue
-            val removedBought = nonLootDeliveries.removeInventory(key, removed, transferredToSack = verdict == RemovalVerdict.DEPOSIT)
+            if (bazaarInventory) reconciliation(scope).noteMarketRemoval(key, removed, now)
+            if (craftingInventory) reconciliation(scope).noteInventoryCraftInput(key, removed, now)
+            val deposited = verdict == RemovalVerdict.DEPOSIT
+            if (deposited || (verdict == RemovalVerdict.IGNORE && cancelMenuGains)) {
+                // Settle a delivery before its inventory gain is removed by a transfer or use.
+                settlement.consumePendingDelivery(key, removed)
+            }
+            val removedBought = nonLootDeliveries.removeInventory(key, removed, transferredToSack = deposited)
             when (verdict) {
                 RemovalVerdict.COST_AND_CREDIT -> {
                     if (removedBought > 0) {
@@ -470,14 +615,14 @@ object InventoryItemPickupPublisher {
                             Debug.decision("[non-loot] possible sack transfer $key x$possibleTransfer")
                         }
                     }
-                    addPendingRemoval(key, removed)
-                    if (!CostLedger.isMiningConsumable(key) && CostLedger.isCostKey(key)) {
+                    buffer.addRemoval(key, removed, now)
+                    if (CostLedger.isNucleusMaterial(key)) {
                         Debug.decision("[cost] saw $key -$removed -> checking cost")
                         CostLedger.onItemRemoved(key, removed)
                     }
                 }
                 RemovalVerdict.DEPOSIT -> {
-                    SacksItemPickupPublisher.noteManualDeposit(key, removed)
+                    reconciliation(scope).noteManualDeposit(key, removed, now)
                     val source = if (leavingSackGui) "leaving sack GUI" else screenTitle ?: "recent sack use or close"
                     Debug.decision("[dep] +$removed $key ($source)")
                 }
@@ -505,186 +650,44 @@ object InventoryItemPickupPublisher {
      * Screens where the player turns items into other items. Matched by screen class first so the
      * client language does not matter, then by title for Hypixel's own menus.
      */
-    private fun isConversionScreen(): Boolean {
-        val screen = SkbMod.mc.getScreenCompat() ?: return false
+    private fun isCraftingTitle(title: String?): Boolean =
+        title != null && (title.contains("craft", ignoreCase = true) || title.contains("合成") || title.contains("工作台"))
+
+    private fun isConversionScreen(screen: Screen?, title: String?): Boolean {
+        if (screen == null) return false
         if (screen is CraftingScreen || screen is AnvilScreen || screen is EnchantmentScreen ||
             screen is BrewingStandScreen || screen is FurnaceScreen
         ) {
             return true
         }
 
-        val title = GuiUtils.getCurrentChestName() ?: return false
-        return CONVERSION_SCREEN_NAMES.any { title.contains(it, ignoreCase = true) }
+        if (title == null) return false
+        return isCraftingTitle(title) || CONVERSION_SCREEN_NAMES.any { title.contains(it, ignoreCase = true) }
     }
 
     /** True for Hypixel's chat-style menus, whose contents never become inventory items. */
-    private fun isMenuScreen(): Boolean {
-        val title = GuiUtils.getCurrentChestName() ?: return false
+    private fun isMenuScreen(title: String?): Boolean {
+        if (title == null) return false
         return MENU_SCREEN_NAMES.any { title.contains(it, ignoreCase = true) }
     }
 
-    /**
-     * The player took items out of a sack, which Hypixel reports as a negative delta. A sack is
-     * storage, so this cancels the increase the scan just saw (or already booked).
-     */
-    /**
-     * A withdrawal means the item left the sack and reappeared in the inventory. Its value was
-     * already credited when it was first mined, so nothing may be added or removed here: we only
-     * drop the in-flight pickup and the counts that the sacks screen already ignored.
-     */
-    /** How much of [amount] of [key] was taken out of a sack earlier and is only coming back. */
-    fun takeReturn(key: String, amount: Int): Int =
-        buffer.takeReturn(key, amount, System.currentTimeMillis())
+    internal fun compactionRecipe(product: String) = ItemTable.compactionRecipe(product)
 
-    /** Raw units a compaction consumed without its product being reported yet. */
-    fun noteCompactionInput(key: String, amount: Int) {
-        buffer.noteCompactionInput(key, amount, System.currentTimeMillis())
-    }
+    private fun pickupTarget(scope: TrackingScope, at: Long): ActivityBucket.PickupTarget? =
+        if (ActivityBucket.isForgeArea() || ActivityBucket.bucketForPickup() == null) null else ActivityBucket.pickupTargetAt(scope, at)
 
-    fun reconcileSackCompaction(key: String, products: Int, ratio: Int, removed: Int): CaptureBuffer.SackCompaction =
-        buffer.reconcileSackCompaction(key, products, ratio, removed, System.currentTimeMillis())
-
-    /**
-     * A stack that left the sack may already have been booked as loot a moment earlier: taking it
-     * out puts it in the inventory, the scan sees `+N`, and the `[Sacks] -N` line arrives after.
-     * Undoing that credit keeps "took it out and put it in a chest" from inflating the session.
-     */
-    private val recentCredits = ArrayDeque<BucketLedger.ItemCredit>()
-    private const val UNDO_WINDOW_MS = 15_000L
-
-    private fun undoRecentCredit(key: String, amount: Long, bucket: BucketData): Long {
-        pruneRecentCredits(System.currentTimeMillis())
-        var remaining = amount
-        while (remaining > 0L) {
-            val index = recentCredits.indexOfLast { it.bucket === bucket && it.key == key && it.remaining > 0L }
-            if (index < 0) break
-            val credit = recentCredits[index]
-            remaining -= BucketLedger.reverseCredit(credit, remaining)
-            if (credit.remaining == 0L) recentCredits.removeAt(index)
-        }
-        val undone = amount - remaining
-        if (undone > 0L) Debug.decision("[sacks] undo +$undone $key (withdrawn right after it was credited)")
-        return undone
-    }
-
-    private fun pruneRecentCredits(now: Long) {
-        while (recentCredits.isNotEmpty() && now - recentCredits.first().atMs > UNDO_WINDOW_MS) {
-            recentCredits.removeFirst()
-        }
-    }
-
-    fun noteWithdrawal(key: String, amount: Int, bucket: BucketData) {
-        if (key.isBlank() || amount <= 0) return
-
-        val explained = buffer.takeSkipped(key, amount)
-        if (explained > 0 && Debug.enabled) {
-            Debug.log("[withdraw] $key -$explained was already ignored while the sacks screen was open")
-        }
-
-        val held = buffer.cancelHold(key, amount - explained)
-        val cancelled = held + cancelPendingGain(key, amount - explained - held)
-        if (cancelled > 0) {
-            if (Debug.enabled) Debug.log("[withdraw] $key -$cancelled cancelled a held pickup")
-        }
-        val unexplained = amount - explained - cancelled
-        val undone = undoRecentCredit(key, unexplained.toLong(), bucket).toInt()
-        val remaining = unexplained - undone
-        val now = System.currentTimeMillis()
-        // Stacks that were never booked can come back in a later sack message.
-        if (amount > undone) buffer.noteReturn(key, amount - undone, now)
-        buffer.notePendingWithdrawal(key, remaining, now)
-        if (remaining > 0 && Debug.enabled) {
-            Debug.log("[withdraw] $key -$remaining awaiting a matching inventory increase")
-        }
-    }
-
-    private fun cancelPendingGain(key: String, amount: Int): Int {
-        if (amount <= 0) return 0
-        var remaining = amount
-        val gains = pendingGains.iterator()
-        while (remaining > 0 && gains.hasNext()) {
-            val gain = gains.next()
-            if (gain.key != key) continue
-            val used = minOf(remaining, gain.amount)
-            remaining -= used
-            gain.amount -= used
-            if (gain.amount == 0) gains.remove()
-        }
-        return amount - remaining
-    }
-
-    private fun addPendingIncrease(key: String, amount: Int, now: Long) {
-        buffer.hold(key, amount, now)
-        if (Debug.enabled) Debug.log("[hold] $key +$amount, waiting for the container to catch up")
-    }
-
-    private fun flushPendingIncreases(now: Long) {
-        for ((key, amount) in buffer.dueHolds(now)) {
-            val credited = applyRemovalCredit(key, amount)
-            if (credited <= 0) continue
-            if (Debug.enabled) Debug.log("[hold] flush $key +$credited after ${PENDING_INCREASE_MS}ms, no container decrease")
-            onItemPickedUp(key, credited, now)
-        }
-    }
-
-    private fun addPendingRemoval(key: String, amount: Int) {
-        buffer.addRemoval(key, amount, System.currentTimeMillis())
-    }
-
-    /**
-     * Consumes pending removals that explain part (or all) of [amount]: the same item leaving and
-     * coming back, or a compactor turning 160 ore into one block.
-     */
-    private fun applyRemovalCredit(key: String, amount: Int): Int =
-        buffer.takeCredit(key, amount, System.currentTimeMillis(), ::compactionRecipe)
-
-    private fun compactionRecipe(product: String): Pair<String, Int>? {
-        val entry = ItemTable.getByKey(product) ?: return null
-        if (entry.compactRatio <= 0) return null
-        val parentName = entry.compactsFrom ?: return null
-        val parentKey = ItemTable.get(parentName)?.key ?: return null
-        return parentKey to entry.compactRatio
-    }
-
-    private fun pickupTarget(at: Long): ActivityBucket.PickupTarget? =
-        if (ActivityBucket.bucketForPickup() == null) null else ActivityBucket.pickupTargetAt(at)
-
-    private fun onItemPickedUp(key: String, amount: Int, observedAt: Long) {
+    private fun ScreenContext.onItemPickedUp(key: String, amount: Int, observedAt: Long, parentDecrease: Int = 0) {
+        val scope = TrackingEnvironment.captureScope ?: return
         Debug.trace("[pick] +$amount $key (scan)")
-        // A supercrafted stack coming back out of the sacks is stock the player already owned.
-        val displayName = ItemTable.getByKey(key)?.name
-        if (displayName != null && SupercraftGuard.guardsInventory(displayName)) return
-
-        val target = if (shouldSkipPickup()) null else pickupTarget(observedAt)
-        pendingGains.addLast(InventoryGain(key, amount, observedAt, target))
+        val target = if (skipPickup) null else pickupTarget(scope, observedAt)
+        PickupSettlement.session(scope).queueInventory(key, amount, observedAt, target, matchRemovals = true, parentDecrease = parentDecrease)
     }
 
-    internal fun flushInventoryGains(now: Long) {
-        while (true) {
-            val gain = pendingGains.firstOrNull() ?: break
-            if (now - gain.at < NonLootDeliveries.INVENTORY_WAIT_MS) break
-            pendingGains.removeFirst()
-            val withdrawn = buffer.takePendingWithdrawal(gain.key, gain.amount, now)
-            val available = gain.amount - withdrawn
-            val excluded = nonLootDeliveries.takeInventory(gain.key, available, gain.at)
-            if (excluded > 0) Debug.decision("[non-loot] inventory ${gain.key} -$excluded")
-            val target = gain.target ?: continue
-            val remaining = available - excluded
-            if (remaining <= 0 || !ActivityBucket.isPickupAllowed()) continue
-            val credit = BucketLedger.add(target.activity, gain.key, remaining.toLong(), target.slice, gain.at) ?: continue
-            ActivityBucket.onWeakSignal(target.activity, gain.at)
-            pruneRecentCredits(credit.atMs)
-            recentCredits.addLast(credit)
-        }
-    }
-
-    private fun shouldSkipPickup(): Boolean {
-        val now = System.currentTimeMillis()
-        val chestName = GuiUtils.getCurrentChestName()
+    private fun shouldSkipPickup(now: Long, chestName: String?, sack: Boolean): Boolean {
 
         if (chestName != null) {
-            if (isAuctionChestName(chestName)) return true
-            if (GuiUtils.isInSacksGui()) return true
+            if (CommerceScreens.isAuctionTitle(chestName)) return true
+            if (sack) return true
             if (chestName == "Pets" || chestName.contains("Hunting Box")) return true
         }
 
@@ -692,87 +695,118 @@ object InventoryItemPickupPublisher {
         if (now - lastAuctionMessageMs < AUCTION_FILTER_MS) return true
         if (now - lastNpcMessageMs < NPC_FILTER_MS) return true
         if (now - lastTradeMs < TRADE_FILTER_MS) return true
-        if (now - lastSupercraftMs < SUPERCRAFT_FILTER_MS) return true
 
         return false
     }
 
-    private fun isBazaarChestName(name: String): Boolean =
-        name.contains("Bazaar") || name.contains("Order options") || name.contains("Instant Buy")
-
-    private fun isAuctionChestName(name: String): Boolean =
-        name.contains("Auction") || name.contains("Create Auction")
-
-    private fun collectInventory(): MutableMap<String, Int> {
+    private fun collectInventory(stacks: ScanStacks, includeCursor: Boolean): MutableMap<String, Int> {
         val result = mutableMapOf<String, Int>()
         val player = SkbMod.mc.player ?: return result
 
         for (i in 0..35) {
-            addStack(result, player.inventory.getItem(i))
+            stacks.add(result, player.inventory.getItem(i))
         }
 
-        addStack(result, player.containerMenu.carried)
+        if (includeCursor) stacks.add(result, player.containerMenu.carried)
 
         return result
     }
 
-    private fun collectContainer(): MutableMap<String, Int> {
+    private fun collectContainer(stacks: ScanStacks, screen: Screen?): MutableMap<String, Int> {
         val result = mutableMapOf<String, Int>()
         val player = SkbMod.mc.player ?: return result
         val playerInventory = player.inventory
 
         for (slot in player.containerMenu.slots) {
             if (slot.container === playerInventory) continue
-            addStack(result, slot.item)
+            stacks.add(result, slot.item)
         }
 
         // Equipping or unequipping armor from the inventory screen must not look like loot.
-        if (SkbMod.mc.getScreenCompat() is InventoryScreen) {
-            addStack(result, player.getItemBySlot(EquipmentSlot.HEAD))
-            addStack(result, player.getItemBySlot(EquipmentSlot.CHEST))
-            addStack(result, player.getItemBySlot(EquipmentSlot.LEGS))
-            addStack(result, player.getItemBySlot(EquipmentSlot.FEET))
-            addStack(result, player.getItemBySlot(EquipmentSlot.OFFHAND))
+        if (screen is InventoryScreen) {
+            stacks.add(result, player.getItemBySlot(EquipmentSlot.HEAD))
+            stacks.add(result, player.getItemBySlot(EquipmentSlot.CHEST))
+            stacks.add(result, player.getItemBySlot(EquipmentSlot.LEGS))
+            stacks.add(result, player.getItemBySlot(EquipmentSlot.FEET))
+            stacks.add(result, player.getItemBySlot(EquipmentSlot.OFFHAND))
         }
 
         return result
     }
 
-    private fun addStack(result: MutableMap<String, Int>, stack: ItemStack) {
-        val entry = getEntryFromStack(stack) ?: return
-        result[entry.key] = (result[entry.key] ?: 0) + stack.count
+    private val stashPages = Regex("""\d+\s*/\s*(?:[2-9]|\d{2,})\b""")
+    private val stashQuantity = Regex("""(?:Amount|Quantity|Stored|In Stash):\s*([\d,]+)""", RegexOption.IGNORE_CASE)
+
+    private class ScanStacks(private val learnColors: Boolean) {
+        var materialPage = false
+        var pageControl = false
+        var measured: MutableSet<String>? = null
+        private val resolved = java.util.IdentityHashMap<ItemStack, ItemTable.Entry?>()
+
+        fun add(result: MutableMap<String, Int>, stack: ItemStack) {
+            if (stack.isEmpty) return
+            if (!resolved.containsKey(stack)) resolved[stack] = getEntryFromStack(stack, learnColors)
+            val entry = resolved[stack] ?: run {
+                if (materialPage && stack.hoverName.getUnformattedString() in listOf("Next Page", "Previous Page")) pageControl = true
+                return
+            }
+            val count = if (materialPage) ItemUtils.getUnformattedLoreLines(stack).firstNotNullOfOrNull {
+                stashQuantity.matchEntire(it.trim())?.groupValues?.get(1)?.replace(",", "")?.toIntOrNull()?.takeIf { n -> n > 0 }
+            }?.also {
+                if (measured == null) measured = mutableSetOf()
+                measured?.add(entry.key)
+            } ?: stack.count else stack.count
+            result[entry.key] = (result[entry.key] ?: 0) + count
+        }
     }
 
-    private fun getEntryFromStack(stack: ItemStack): ItemTable.Entry? {
+    private fun getEntryFromStack(stack: ItemStack, learnColors: Boolean = true): ItemTable.Entry? {
         if (stack.isEmpty) return null
 
-        val formattedName = stack.hoverName.getFormattedString()
-        var name = ItemUtils.getCleanItemName(formattedName)
-        if (name.isBlank()) return null
+        val hoverName = stack.hoverName
+        val plainName = hoverName.getUnformattedString()
+        val cleanName = ItemUtils.getCleanItemName(plainName)
+        if (cleanName.isBlank()) return null
+        ItemTable.get(cleanName)?.let { entry ->
+            // Quantum and The One share a visible name; their IDs identify the bundles.
+            val resolved = if (entry.key == "ENCHANTED_BOOK_BUNDLE_QUANTUM") {
+                ItemUtils.readSkyblockItemData(stack)?.id?.let(ItemTable::getByKey) ?: entry
+            } else entry
+            if (learnColors) ItemColors.learn(resolved, stack)
+            return resolved
+        }
 
+        var name = cleanName
+        val amount = plainName.lastIndexOf(" x")
+        if (amount >= 0 && amount + 2 < plainName.length &&
+            (amount + 2 until plainName.length).all { plainName[it].isDigit() }
+        ) {
+            name = ItemUtils.getCleanItemName(hoverName.getFormattedString())
+        }
+
+        val isPet = name.startsWith("[Lvl ")
+        val petData = if (isPet) ItemUtils.readSkyblockItemData(stack) else null
         if (name == "Enchanted Book") {
             val bookName = ItemUtils.getEnchantedBookName(stack)
             if (!bookName.isNullOrBlank()) name += " ($bookName)"
-        } else if (name.startsWith("[Lvl ")) {
-            val tier = getPetTier(stack)
+        } else if (isPet) {
+            val tier = getPetTier(petData?.petInfo)
             if (tier != null) name += " (${tier.uppercase()})"
         }
 
-        val byName = ItemTable.get(name)
+        val byName = if (name != cleanName) ItemTable.get(name) else null
         if (byName != null) {
-            ItemColors.remember(byName.key, ItemUtils.getRarityPrefix(stack, formattedName))
+            if (learnColors) ItemColors.learn(byName, stack)
             return byName
         }
 
         // Some items display under a name the table does not know (essences are the reason this
         // exists) while carrying a custom data id that IS the price key. Try that before giving up,
         // and remember what we saw so a miss is diagnosable instead of silent.
-        val customId = ItemUtils.getCustomData(stack)
-            ?.let { ItemUtils.getCustomDataId(it) }
-            ?.takeIf { it.isNotBlank() }
+        val customId = if (isPet) petData?.id else ItemUtils.readSkyblockItemData(stack)?.id
         val byId = customId?.let { ItemTable.getByKey(it) }
         if (byId != null) {
-            ItemColors.remember(byId.key, ItemUtils.getRarityPrefix(stack, formattedName))
+            if (learnColors) ItemColors.learn(byId, stack)
             return byId
         }
 
@@ -785,31 +819,31 @@ object InventoryItemPickupPublisher {
         return null
     }
 
-    private fun getPetTier(stack: ItemStack): String? {
-        val customData = ItemUtils.getCustomData(stack) ?: return null
+    private fun getPetTier(petInfo: String?): String? {
+        if (petInfo == null) return null
         return try {
-            val petInfo = ItemUtils.getCustomDataPetInfo(customData) ?: return null
             JsonParser.parseString(petInfo).asJsonObject.get("tier")?.takeIf { it.isJsonPrimitive }?.asString
         } catch (e: Exception) {
             null
         }
     }
 
-    private fun resetInventoryState() {
-        previousInventory = null
-        previousContainer = null
-        lastScreenOpen = false
+    private fun resetInventoryBaseline() {
+        lastCraftClosedMs = 0L
+        baseline.clear()
+        lastClosedWasStash = false
+        lastScreen = null
+        bazaarSignActive = false
+        inFlight.get(TrackingEnvironment.scope)?.apply {
+            bazaar.clear()
+            consumables.clear()
+        }
         wasInSackGui = false
         lastSackScreenClosedMs = 0L
         lastHandSackUseMs = 0L
         isInventoryLoaded = false
         lastFingerprint = null
         fingerprintStableSince = null
-        buffer.clear()
-        if (Debug.verbose && hasPendingConsumableUses()) {
-            Debug.trace("[mining use] pending slots cleared on inventory reset: ${miningConsumableUses.slots()}")
-        }
-        miningConsumableUses.clear()
     }
 
     /**

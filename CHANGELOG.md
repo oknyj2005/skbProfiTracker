@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.12
+
+### English
+
+- **Final Minecraft 26.2 release**: `0.1.12` is the last release for `26.2-fabric`. Starting after this release, Minecraft 26.2 will no longer receive updates; future development and releases target **Minecraft 26.3** (`26.3-fabric`) only.
+- Added **Minecraft 26.3** (`26.3-fabric`) builds alongside the final `26.2-fabric` build (Fabric API `0.167.0+26.3`, Fabric Loader `0.20.1`, Java 25+).
+- Rebuilt pickup settlement (`PickupSettlement`, `DeliveryBook`, `ReceiptPlanner`) to reconcile inventory diffs, Sack batches, Stash pickups/transfers, Bazaar/Forge deliveries, Supercraft compaction, and personal Slayer drop announcements with atomic `Session`/`Total` updates and `/skbprofit review` & `/skbprofit explain` diagnostics.
+- Added `MAIN`/`ALPHA` tracking environment isolation, closing settlement on world change or disconnect, Rift boss run tracking, and updated gemstone/ore compaction display rules (80 Flawed / 6,400 Rough → Fine; 160 raw Tungsten, Umber, or Titanium → Enchanted in plain Mining) with a 1M display threshold.
+- Fixed multiple settlement, compaction, Stash recovery, `/pickupstash`, `Total` reset crossing, and Slayer helmet/drop attribution edge cases; tightened Bazaar/Auction price JSON numeric validation; clarified `/skbprofit nucleustime [on|off]` for regular Mining timing on Crystal Hollows entry.
+
+### 简体中文
+
+- **Minecraft 26.2 最终版本**：`0.1.12` 是 `26.2-fabric` 的最后一个发布版本。此后 26.2 停止更新，后续开发与发布仅面向 **Minecraft 26.3**（`26.3-fabric`）。
+- 同步提供 **Minecraft 26.3**（`26.3-fabric`，Fabric API `0.167.0+26.3`、Fabric Loader `0.20.1`、Java 25+）与 `26.2-fabric` 最终构建产物。
+- 重构物品结算链路（`PickupSettlement`、`DeliveryBook`、`ReceiptPlanner`），统一对账背包差分、Sack 批次、Stash 取回/转存、Bazaar/Forge 交付、Supercraft 压缩与 Slayer 个人掉落公告，支持 `Session`/`Total` 原子更正，并新增 `/skbprofit review` 与 `/skbprofit explain` 诊断命令。
+- 新增 `MAIN`/`ALPHA` 多环境隔离、切图/断线收尾结算与 Rift Boss 追踪；更新宝石与原矿折算展示规则（80 Flawed / 6,400 Rough → Fine；普通 Mining 160 原矿 Tungsten/Umber/Titanium → 附魔矿，单列阈值 1M）。
+- 修复多项结算、压缩、Stash 恢复、`/pickupstash` 竞态、跨 `Total` 重置批次与 Slayer 头盔/掉落归属边界问题；加强 Bazaar/拍卖行价格 JSON 数值校验；明确 `/skbprofit nucleustime [on|off]` 控制进入 Crystal Hollows 时是否自动开启普通 Mining 计时。
+
 ## 0.1.11
 
 ### English

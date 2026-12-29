@@ -32,9 +32,16 @@ pluginManagement {
 
 rootProject.buildFileName = "root.gradle.kts"
 
-listOf(
-    "26.2-fabric",
-).forEach { version ->
+val enable26_3 = providers.gradleProperty("enable26_3")
+    .map { it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
+
+val activeVersions = buildList {
+    add("26.2-fabric")
+    if (enable26_3) add("26.3-fabric")
+}
+
+activeVersions.forEach { version ->
     include(":$version")
     project(":$version").apply {
         projectDir = file("versions/$version")

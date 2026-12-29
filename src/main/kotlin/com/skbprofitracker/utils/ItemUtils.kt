@@ -6,13 +6,11 @@ import com.skbprofitracker.utils.ChatUtils.removeFormatting
 import com.skbprofitracker.utils.enums.ColorCodes.GRAY
 import com.mojang.serialization.JsonOps
 import net.minecraft.core.component.DataComponents
-import net.minecraft.world.item.component.CustomData
 import net.minecraft.world.item.ItemStack
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.NbtOps
 import net.minecraft.nbt.NumericTag
 import net.minecraft.nbt.StringTag
-import net.minecraft.world.item.FishingRodItem
 
 object ItemUtils {
     private val npcAmountSuffix = Regex(".+ §8x\\d+$")
@@ -30,39 +28,14 @@ object ItemUtils {
         return loreLines
     }
 
-    /*
-     * Gets the formatted lore lines from the item stack.
-     * Null lines are returned as empty strings.
-     * @param stack The item stack to get the lore lines from.
-     * @returns {List<String>} The lore lines with formatting.
-     */
-    fun getFormattedLoreLines(stack: ItemStack): List<String> {
-        if (stack.isEmpty) return emptyList()
-        val loreLines = stack.get(DataComponents.LORE)?.lines()?.map { it?.getFormattedString() ?: "" } ?: emptyList()
-        return loreLines
-    }
+    data class SkyblockItemData(val id: String, val petInfo: String?)
 
-    /**
-     * Returns the item's custom data component (CUSTOM_DATA), or null if absent.
-     */
-    fun getCustomData(stack: ItemStack): CustomData? {
+    fun readSkyblockItemData(stack: ItemStack): SkyblockItemData? {
         if (stack.isEmpty) return null
-        return stack.get(DataComponents.CUSTOM_DATA)
-    }
-
-    /**
-     * Returns the "id" field from custom data (e.g. "PET" for pets).
-     */
-    fun getCustomDataId(customData: CustomData): String? =
-        readCustomDataValue(customData.copyTag(), "id")
-
-    /**
-     * Returns the petInfo JSON string for a pet stack.
-     */
-    fun getCustomDataPetInfo(customData: CustomData): String? {
-        val tag = customData.copyTag()
-        if (readCustomDataValue(tag, "id") != "PET") return null
-        return readCustomDataValue(tag, "petInfo")
+        val tag = stack.get(DataComponents.CUSTOM_DATA)?.copyTag() ?: return null
+        val id = readCustomDataValue(tag, "id")?.takeIf { it.isNotBlank() } ?: return null
+        val petInfo = if (id == "PET") readCustomDataValue(tag, "petInfo") else null
+        return SkyblockItemData(id, petInfo)
     }
 
     private fun readCustomDataValue(tag: CompoundTag, key: String): String? = when (val value = tag.get(key)) {
@@ -83,11 +56,14 @@ object ItemUtils {
         var cleanedItemName = itemName
 
         // Booster cookie menu or NPCs append the amount to the item name - e.g. §9Fish Affinity Talisman §8x1
-        if (npcAmountSuffix.matches(cleanedItemName)) {
+        if (" §8x" in cleanedItemName && npcAmountSuffix.matches(cleanedItemName)) {
             cleanedItemName = cleanedItemName.substringBeforeLast(' ')
         }
 
         cleanedItemName = cleanedItemName.removeFormatting()
+        if (cleanedItemName.startsWith("◆") && " Rune " in cleanedItemName) {
+            cleanedItemName = cleanedItemName.drop(1).trimStart()
+        }
 
         // ☘ Rough Jade Gemstone -> Rough Jade Gemstone
         if (cleanedItemName.endsWith(" Gemstone")) {
@@ -95,34 +71,6 @@ object ItemUtils {
         }
 
         return cleanedItemName
-    }
-
-    /*
-     * Checks if the item is a Dirt Rod.
-     * @param item The item to check.
-     * @returns {Boolean} True if the item is a Dirt Rod, false otherwise.
-     */
-    fun isDirtRod(item: ItemStack?): Boolean {
-        if (item == null || item.isEmpty) return false
-        return item.hoverName.getUnformattedString().contains("Dirt Rod")
-    }
-
-    /*
-     * Checks if the item is a Skyblock fishing rod.
-     * @param item The item stack to check.
-     * @returns {Boolean} True if the item is a fishing rod, false otherwise.
-     */
-    fun isFishingRod(itemStack: ItemStack?): Boolean {
-        if (itemStack == null || itemStack.isEmpty) return false        
-        if (itemStack.item == null || itemStack.item !is FishingRodItem) return false
-
-        val name = itemStack.hoverName.getUnformattedString()
-        if (name.contains("Carnival Rod")) return false
-
-        val loreLines = getUnformattedLoreLines(itemStack)
-        if (loreLines.any { it.contains("This rod is broken")}) return false
-
-        return loreLines.any { it.contains("FISHING ROD", ignoreCase = true) || it.contains("FISHING WEAPON", ignoreCase = true) }
     }
 
     private val PET_NAME_TO_ID = mapOf(
@@ -138,7 +86,7 @@ object ItemUtils {
      * Converts a pet display name (e.g. T-Rex, Flying Fish) to the base ID without level information (TYRANNOSAURUS, FLYING_FISH).
      */
     fun getPetBaseIdByDisplayName(petDisplayName: String): String {
-        val name = petDisplayName.removeFormatting().trim()
+        val name = petDisplayName.removeFormatting().replace(Regex("[^\\p{L}\\p{N}\\s'-]"), "").trim()
         return PET_NAME_TO_ID[name]
             ?: name.replace("-", " ").split(Regex("\\s+")).joinToString("_").uppercase()
     }
@@ -149,7 +97,8 @@ object ItemUtils {
      * @returns {String} The item ID for the level 1 pet, e.g. FLYING_FISH;4
      */
     fun getLevel1PetId(petDisplayName: String): String {
-        val rarityCode = CommonUtils.getRarityNumericCode(petDisplayName.substring(0, 2))
+        val color = leadingCodes(petDisplayName)?.chunked(2)?.lastOrNull { it[1].lowercaseChar() in "0123456789abcdef" }
+        val rarityCode = CommonUtils.getRarityNumericCode(color?.lowercase().orEmpty())
         val basePetId = getPetBaseIdByDisplayName(petDisplayName)
         val itemIdLevel1 = "${basePetId};${rarityCode}"
         return itemIdLevel1
@@ -212,21 +161,21 @@ object ItemUtils {
      * @param stack The item stack to read the rarity line from.
      * @returns {String?} The formatting codes of the rarity line, or null when there is none.
      */
-    fun getRarityPrefix(stack: ItemStack, formattedName: String? = null): String? {
+    fun getRarityPrefix(stack: ItemStack): String? {
         if (stack.isEmpty) return null
 
         val lore = stack.get(DataComponents.LORE)?.lines().orEmpty()
         for (index in lore.indices.reversed()) {
-            val line = lore[index].getFormattedString()
-            if (RARITY_LINE.matches(line.removeFormatting().trim().uppercase())) {
-                leadingCodes(line)?.let { return it }
+            val line = lore[index]
+            if (RARITY_LINE.matches(line.getUnformattedString().trim().uppercase())) {
+                leadingCodes(line.getFormattedString())?.let { return it }
                 break
             }
         }
 
         // Attribute shards do not always repeat the rarity in the lore; their hover name is
         // already coloured by rarity though ("§6Paragon Shard").
-        return leadingCodes(formattedName ?: stack.hoverName.getFormattedString())?.takeIf { prefix ->
+        return leadingCodes(stack.hoverName.getFormattedString())?.takeIf { prefix ->
             prefix.any { it in "0123456789abcde" } && prefix.none { it in "f78" }
         }
     }
@@ -236,7 +185,7 @@ object ItemUtils {
         val prefix = StringBuilder()
         var i = 0
         while (i + 1 < text.length && text[i] == '§') {
-            prefix.append(text, i, 2)
+            prefix.append(text, i, i + 2)
             i += 2
         }
         return prefix.toString().ifEmpty { null }

@@ -1,17 +1,19 @@
 package com.skbprofitracker.tracker
 
-import com.skbprofitracker.features.overlays.base.TrackerViewMode
+import com.skbprofitracker.capture.RiftBossTier
+import com.skbprofitracker.capture.SlayerDrop
+import com.skbprofitracker.capture.SlayerDropAnnouncements
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
+import com.skbprofitracker.events.EventBus
+import com.skbprofitracker.environment.TrackingScopeChanged
+import com.skbprofitracker.utils.data.SkbData
 import com.skbprofitracker.items.ItemTable
 import com.skbprofitracker.price.PriceCache
 import com.skbprofitracker.utils.Debug
 import com.skbprofitracker.price.PriceMode
 import com.skbprofitracker.utils.data.BucketData
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 import com.skbprofitracker.utils.data.PersistentDataManager
-import net.fabricmc.loader.api.FabricLoader
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 
 data class ItemLine(
     val name: String,
@@ -19,9 +21,18 @@ data class ItemLine(
     val amount: Long,
     val unitPrice: Double?,
     val value: Double,
+    // Edits always address the original stacks.
+    val fine: FineQuantity? = null,
 )
 
-data class TrackerViewTarget(val activity: Activity, val filter: String, val mode: TrackerViewMode) {
+data class FineQuantity(val stacks: Map<String, Long>)
+
+data class TrackerViewTarget(
+    val activity: Activity,
+    val filter: String,
+    val mode: TrackerViewMode,
+    val scope: TrackingScope,
+) {
     val canEditItems: Boolean get() = filter != BucketLedger.ALL
 
     val label: String
@@ -52,6 +63,7 @@ data class ProfitView(
      * around. They show a plain total instead, and so does the combined mining view.
      */
     val showPerHour: Boolean = true,
+    val riftBossTiers: List<Pair<String, Long>> = emptyList(),
 )
 
 /**
@@ -77,17 +89,23 @@ object BucketLedger {
         private set
     private val resetTimes = mutableMapOf<TrackerViewTarget, Long>()
 
-    internal fun saveContentChange() {
+    internal fun saveContentChange(scope: TrackingScope) {
         contentRevision++
-        PersistentDataManager.saveSkbDataToFileAsync()
+        PersistentDataManager.markDirty(scope.env)
     }
 
-    internal fun addElapsed(bucket: BucketData, seconds: Long) {
-        if (seconds <= 0) return
-        bucket.sessionElapsedSeconds += seconds
-        bucket.totalElapsedSeconds += seconds
+    internal fun addElapsed(scope: TrackingScope, activity: Activity, slice: String?, seconds: Long, since: Long? = null) {
+        if (seconds <= 0 || TrackingEnvironment.captureScope != scope) return
+        val bucket = storage(activity, slice, scope)
+        fun elapsed(mode: TrackerViewMode): Long {
+            val start = since ?: return seconds
+            val skipped = (resetAt(scope, activity, slice, mode) - start).coerceAtLeast(0)
+            return (seconds - (skipped + 999) / 1000).coerceAtLeast(0)
+        }
+        bucket.sessionElapsedSeconds += elapsed(TrackerViewMode.SESSION)
+        bucket.totalElapsedSeconds += elapsed(TrackerViewMode.TOTAL)
         timeRevision++
-        PersistentDataManager.saveSkbDataToFileAsync()
+        PersistentDataManager.markDirty(scope.env)
     }
 
     /** Display order for the corpse breakdown. */
@@ -110,46 +128,47 @@ object BucketLedger {
      */
     private val HOLLOWS_ONLY = setOf("OIL_BARREL")
 
-    var priceMode: PriceMode = PriceMode.INSTA_SELL
+    var priceMode: PriceMode
+        get() = runCatching { PriceMode.valueOf(data()?.priceMode.orEmpty()) }.getOrDefault(PriceMode.INSTA_SELL)
         set(value) {
-            field = value
-            data().priceMode = value.name
-            PersistentDataManager.saveSkbDataToFileAsync()
+            val scope = TrackingEnvironment.refresh() ?: return
+            val data = data(scope)
+            if (data.priceMode == value.name) return
+            data.priceMode = value.name
+            PersistentDataManager.markDirty(scope.env)
         }
 
-    var viewMode: TrackerViewMode = TrackerViewMode.SESSION
+    var viewMode: TrackerViewMode
+        get() = runCatching { TrackerViewMode.valueOf(data()?.viewMode.orEmpty()) }.getOrDefault(TrackerViewMode.SESSION)
         set(value) {
-            field = value
-            data().viewMode = value.name
-            PersistentDataManager.saveSkbDataToFileAsync()
+            val scope = TrackingEnvironment.refresh() ?: return
+            val data = data(scope)
+            if (data.viewMode == value.name) return
+            data.viewMode = value.name
+            PersistentDataManager.markDirty(scope.env)
         }
 
-    /** Which slayer type the overlay shows; [ALL] shows the sum of every type. */
-    var slayerFilter: String = ALL
-        private set
-
-    /** Which mining slice the overlay shows; [ALL] shows the sum of every slice. */
-    var miningFilter: String = ALL
-        private set
+    var nucleusTiming: Boolean
+        get() = data()?.nucleusTiming == true
+        set(value) {
+            val scope = TrackingEnvironment.refresh() ?: return
+            val data = data(scope)
+            if (data.nucleusTiming == value) return
+            data.nucleusTiming = value
+            PersistentDataManager.markDirty(scope.env)
+        }
 
     fun init() {
-        priceMode = runCatching { PriceMode.valueOf(data().priceMode) }.getOrDefault(PriceMode.INSTA_SELL)
-        slayerFilter = data().slayerFilter
-        miningFilter = data().miningFilter
-
-        // A session lasts one game launch: clear it on start so a restart never keeps
-        // yesterday's numbers. Only the total is meant to accumulate across launches.
-        viewMode = TrackerViewMode.SESSION
-        data().viewMode = TrackerViewMode.SESSION.name
-        for (activity in Activity.entries) {
-            clearSession(data().bucket(activity.bucketKey))
+        EventBus.subscribe(TrackingScopeChanged::class) {
+            resetTimes.clear()
         }
-        data().slayerTypes.values.forEach { clearSession(it) }
-        data().miningTypes.values.forEach { clearSession(it) }
-        migrateBaseMiningBucket()
-        CostLedger.migrateMiningCosts()
-        importBossHistoryOnce()
-        PersistentDataManager.saveSkbDataToFileAsync()
+    }
+
+    fun migrateMainOnce() {
+        PersistentDataManager.migrateMainOnce { main ->
+            val movedBucket = migrateBaseMiningBucket(main)
+            CostLedger.migrateMiningCosts(main) || movedBucket
+        }
     }
 
     /**
@@ -157,16 +176,15 @@ object BucketLedger {
      * ore that went straight into a sack was invisible. Fold whatever is left there into the
      * plain mining slice; the ALL view sums both, so no number changes.
      */
-    private fun migrateBaseMiningBucket() {
-        val base = data().mining
+    private fun migrateBaseMiningBucket(data: SkbData): Boolean {
+        val base = data.mining
         val empty = base.sessionItems.isEmpty() && base.totalItems.isEmpty() &&
             base.sessionElapsedSeconds == 0L && base.totalElapsedSeconds == 0L &&
             base.sessionCosts.isEmpty() && base.totalCosts.isEmpty() &&
-            base.sessionCoinsSpent == 0.0 && base.totalCoinsSpent == 0.0 &&
-            base.sessionBosses == 0L && base.totalBosses == 0L
-        if (empty) return
+            base.sessionCoinsSpent == 0.0 && base.totalCoinsSpent == 0.0
+        if (empty) return false
 
-        val target = data().miningTypeBucket(ActivityBucket.MINING_NORMAL)
+        val target = data.miningTypeBucket(ActivityBucket.MINING_NORMAL)
         base.sessionItems.forEach { (key, amount) -> target.sessionItems.merge(key, amount, Long::plus) }
         base.totalItems.forEach { (key, amount) -> target.totalItems.merge(key, amount, Long::plus) }
         target.sessionElapsedSeconds += base.sessionElapsedSeconds
@@ -184,39 +202,7 @@ object BucketLedger {
         base.totalCoinsSpent = 0.0
         base.sessionCosts.clear()
         base.totalCosts.clear()
-    }
-
-    /**
-     * One-time migration of the boss counts that were tracked before this mod had a counter.
-     * The file is written by hand (see `tools/`), applied on the next launch and then removed,
-     * so no personal history ever ships inside the jar.
-     */
-    private fun importBossHistoryOnce() {
-        val path = FabricLoader.getInstance().configDir.resolve("skbprofitracker/boss_history.json")
-        if (!Files.exists(path)) return
-        val counts = runCatching {
-            Files.newBufferedReader(path, StandardCharsets.UTF_8).use { reader ->
-                val type = object : TypeToken<Map<String, Long>>() {}.type
-                Gson().fromJson<Map<String, Long>>(reader, type)
-            }
-        }.getOrNull()
-        if (counts != null) {
-            counts.forEach { (type, bosses) ->
-                if (bosses > 0) data().slayerTypeBucket(type).totalBosses = bosses
-            }
-        }
-        runCatching { Files.delete(path) }
-    }
-
-    private fun clearSession(bucket: BucketData) {
-        bucket.sessionElapsedSeconds = 0
-        bucket.sessionItems.clear()
-        bucket.sessionCosts.clear()
-        bucket.sessionCoinsSpent = 0.0
-        bucket.sessionEstimatedSlayerFees = 0L
-        bucket.sessionBosses = 0
-        bucket.sessionCorpses = 0
-        bucket.sessionCorpseTypes.clear()
+        return true
     }
 
     /**
@@ -224,13 +210,20 @@ object BucketLedger {
      * being fought, mining drops to the slice that is running (plain / nucleus / corpse), so
      * the per-type view and the combined view stay consistent.
      */
-    fun storage(activity: Activity, slice: String? = liveType(activity)): BucketData =
-        slice?.let { sliceStorage(activity, it) } ?: data().bucket(bucketName(activity))
+    internal fun storage(activity: Activity, slice: String?, scope: TrackingScope): BucketData {
+        val data = data(scope)
+        if (slice == null) return data.bucket(activity.bucketKey)
+        return when (activity) {
+            Activity.SLAYER -> data.slayerTypeBucket(slice)
+            Activity.MINING -> data.miningTypeBucket(slice)
+            Activity.RIFT -> data.rift
+        }
+    }
 
-    /** Writes into one specific sub-type bucket, creating it on demand. */
-    fun sliceStorage(activity: Activity, slice: String): BucketData {
-        val types = subTypes(activity) ?: return data().bucket(bucketName(activity))
-        return types.getOrPut(slice) { BucketData() }
+    internal fun timingSeconds(activity: Activity, slice: String?): Long {
+        val data = data() ?: return 0
+        val bucket = if (slice == null) data.bucket(activity.bucketKey) else subTypes(activity)?.get(slice)
+        return bucket?.sessionElapsedSeconds ?: 0
     }
 
     /** The sub-type being recorded right now ("Inferno Demonlord", "Corpse", ...), or null. */
@@ -245,32 +238,28 @@ object BucketLedger {
 
     /** The per-type map of an activity, or null when the activity is not split. */
     private fun subTypes(activity: Activity): MutableMap<String, BucketData>? = when (activity) {
-        Activity.SLAYER -> data().slayerTypes
-        Activity.MINING -> data().miningTypes
+        Activity.SLAYER -> data()?.slayerTypes
+        Activity.MINING -> data()?.miningTypes
         Activity.RIFT -> null
     }
 
     /** The filter currently applied to an activity; Rift has no split. */
     fun filterFor(activity: Activity): String = when (activity) {
-        Activity.SLAYER -> slayerFilter
-        Activity.MINING -> miningFilter
+        Activity.SLAYER -> data()?.slayerFilter ?: ALL
+        Activity.MINING -> data()?.miningFilter ?: ALL
         Activity.RIFT -> ALL
     }
 
     fun setFilter(activity: Activity, value: String) {
+        val scope = TrackingEnvironment.refresh() ?: return
         if (filterFor(activity) == value) return
+        val data = data(scope)
         when (activity) {
-            Activity.SLAYER -> {
-                slayerFilter = value
-                data().slayerFilter = value
-            }
-            Activity.MINING -> {
-                miningFilter = value
-                data().miningFilter = value
-            }
+            Activity.SLAYER -> data.slayerFilter = value
+            Activity.MINING -> data.miningFilter = value
             Activity.RIFT -> return
         }
-        PersistentDataManager.saveSkbDataToFileAsync()
+        PersistentDataManager.markDirty(scope.env)
     }
 
     fun availableFilters(activity: Activity): List<String> {
@@ -280,23 +269,53 @@ object BucketLedger {
             Activity.RIFT -> return emptyList()
         }
         val stored = storedTypes(activity).filterNot { it in known || it == ALL }.sorted()
-        return listOf(ALL) + (known + stored).filterNot { activity == Activity.SLAYER && it == "Riftstalker Bloodfiend" }
+        return listOf(ALL) + (known + stored).filterNot { activity == Activity.SLAYER && it == SlayerType.RIFTSTALKER.questName }
     }
 
-    fun currentTarget(): TrackerViewTarget? =
-        ActivityBucket.current?.let { TrackerViewTarget(it, filterFor(it), viewMode) }
+    fun currentTarget(): TrackerViewTarget? {
+        val scope = TrackingEnvironment.captureScope ?: return null
+        val activity = ActivityBucket.current ?: return null
+        return TrackerViewTarget(activity, filterFor(activity), viewMode, scope)
+    }
 
+    private val forgeOnly = setOf(
+        "REFINED_MITHRIL", "REFINED_TITANIUM", "REFINED_TUNGSTEN", "REFINED_UMBER",
+        "MITHRIL_PLATE", "TUNGSTEN_PLATE", "UMBER_PLATE", "GEMSTONE_MIXTURE",
+        "GLACITE_AMALGAMATION", "BEJEWELED_HANDLE",
+    )
+    // Only pending receipts retain a strong reference. Manual edits retire their units first.
+    private val liveCredits = java.util.WeakHashMap<ItemCredit, Unit>()
     class ItemCredit internal constructor(
         internal val bucket: BucketData,
+        internal val scope: TrackingScope,
         val key: String,
         val amount: Long,
         val atMs: Long,
         inSession: Boolean,
     ) {
         internal var remaining = amount
+        // Manually removed units still explain a delivery, but cannot debit the ledger twice.
+        internal var edited = 0L
+        internal fun debitFor(units: Long) = (units - edited).coerceAtLeast(0L)
+        internal fun consume(units: Long) {
+            val debit = debitFor(units)
+            remaining -= debit
+            edited -= units - debit
+        }
         internal val sessionRevision = bucket.sessionRevision.takeIf { inSession }
         internal val totalRevision = bucket.totalRevision
+        internal val bookedInSession get() = sessionRevision != null
+
+        // A new trade cannot claim a gain from a previous view. Explicit corrections
+        // by ID (e.g. a late helmet deletion) still use reverseCredit independently.
+        internal fun isCurrentForDelivery(allowClosing: Boolean = false): Boolean =
+            canWrite(scope, allowClosing) && bucket.sessionRevision == sessionRevision && bucket.totalRevision == totalRevision
+
+        internal val currentForDelivery get() = isCurrentForDelivery(allowClosing = false)
     }
+
+    private fun canWrite(scope: TrackingScope, allowClosing: Boolean): Boolean =
+        if (allowClosing) TrackingEnvironment.canSettle(scope) else TrackingEnvironment.captureScope == scope
 
     fun add(
         activity: Activity,
@@ -304,8 +323,23 @@ object BucketLedger {
         amount: Long,
         slice: String? = if (activity == Activity.SLAYER) ActivityBucket.slayerPickupSlice else liveType(activity),
         receivedAtMs: Long? = null,
+        scope: TrackingScope? = TrackingEnvironment.captureScope,
+    ): ItemCredit? = addSettled(activity, key, amount, slice, receivedAtMs, scope, allowClosing = false)
+
+    internal fun addSettled(
+        activity: Activity,
+        key: String,
+        amount: Long,
+        slice: String?,
+        receivedAtMs: Long?,
+        scope: TrackingScope?,
+        allowClosing: Boolean,
     ): ItemCredit? {
-        if (amount <= 0) return null
+        if (scope == null || !canWrite(scope, allowClosing) || amount <= 0) return null
+        if (SlayerDropAnnouncements.usesAnnouncement(key)) {
+            Debug.trace("[slayer drop] skip pickup +$amount $key (reserved for drop settlement)")
+            return null
+        }
 
         // Keys, gummi bears and the four mining consumables are payments, never loot. Mining never
         // yields them, so anything that reaches this path is a sack shuffle or a purchase, and
@@ -332,23 +366,63 @@ object BucketLedger {
             }
         }
 
-        if (receivedAtMs != null && receivedAtMs < resetAt(activity, slice, TrackerViewMode.TOTAL)) return null
+        return recordItem(activity, key, amount, slice, receivedAtMs, scope)
+    }
 
-        var remaining = amount
-        if (activity == Activity.MINING) {
-            // Corpse and nucleus loot is booked from chat first; the same items then walk into the
-            // inventory a tick later and must not be counted a second time as plain mining.
-            remaining -= consumeCredit(key, amount)
-            if (remaining <= 0) return null
+    internal fun addSlayerDrop(drop: SlayerDrop, receivedAtMs: Long, scope: TrackingScope): ItemCredit? =
+        addSettledSlayerDrop(drop, receivedAtMs, scope, allowClosing = false)
+
+    internal fun addSettledSlayerDrop(drop: SlayerDrop, receivedAtMs: Long, scope: TrackingScope, allowClosing: Boolean): ItemCredit? {
+        if (!canWrite(scope, allowClosing) || drop.amount <= 0) return null
+        return recordItem(Activity.SLAYER, drop.key, drop.amount, drop.slayer.questName, receivedAtMs, scope)
+    }
+
+    internal fun addPetLevelUp(activity: Activity, key: String) {
+        val scope = TrackingEnvironment.captureScope ?: return
+        val slice = if (activity == Activity.SLAYER) ActivityBucket.slayerPickupSlice else liveType(activity)
+        recordItem(activity, key, 1L, slice, null, scope, ItemOrigin.PET_LEVEL_UP)
+    }
+
+    private enum class ItemOrigin { ACTIVITY_LOOT, MINING_REWARD, PET_LEVEL_UP }
+
+    private fun recordItem(
+        activity: Activity,
+        key: String,
+        amount: Long,
+        slice: String?,
+        receivedAtMs: Long?,
+        scope: TrackingScope,
+        origin: ItemOrigin = ItemOrigin.ACTIVITY_LOOT,
+    ): ItemCredit? {
+        val source = when (activity) {
+            Activity.SLAYER -> slice
+            Activity.MINING -> slice ?: ActivityBucket.MINING_NORMAL
+            Activity.RIFT -> SlayerType.RIFTSTALKER.questName
         }
+        // Forge output can arrive after the click receipt expires or without a visible
+        // result slot. Keep explicit Corpse/Nucleus rewards on their own trusted path.
+        if (origin == ItemOrigin.ACTIVITY_LOOT && activity == Activity.MINING &&
+            source == ActivityBucket.MINING_NORMAL && key in forgeOnly) {
+            Debug.trace("[gate] skip +$amount $key (Forge output)")
+            return null
+        }
+        val allowed = when (origin) {
+            ItemOrigin.ACTIVITY_LOOT -> key == COINS_KEY || ItemTable.lootSources.allows(key, source)
+            ItemOrigin.MINING_REWARD -> ItemTable.lootSources.allowsMiningReward(key, checkNotNull(source))
+            ItemOrigin.PET_LEVEL_UP -> true
+        }
+        if (!allowed) {
+            Debug.trace("[gate] skip +$amount $key (not loot for ${source ?: activity.name})")
+            return null
+        }
+        if (receivedAtMs != null && receivedAtMs < resetAt(scope, activity, slice, TrackerViewMode.TOTAL)) return null
 
-        val bucket = storage(activity, slice)
-        val inSession = receivedAtMs == null || receivedAtMs >= resetAt(activity, slice, TrackerViewMode.SESSION)
-        val credit = ItemCredit(bucket, key, remaining, System.currentTimeMillis(), inSession)
-        if (credit.sessionRevision != null) bucket.sessionItems.merge(key, remaining, Long::plus)
-        bucket.totalItems.merge(key, remaining, Long::plus)
-        if (activity == Activity.MINING) rememberMiningAdd(credit)
-        saveContentChange()
+        val bucket = storage(activity, slice, scope)
+        val inSession = receivedAtMs == null || receivedAtMs >= resetAt(scope, activity, slice, TrackerViewMode.SESSION)
+        val credit = ItemCredit(bucket, scope, key, amount, System.currentTimeMillis(), inSession)
+        liveCredits[credit] = Unit
+        bucket.recordItem(key, amount, inSession)
+        saveContentChange(scope)
         return credit
     }
 
@@ -356,85 +430,66 @@ object BucketLedger {
      * Books a haul the server already printed in chat (corpse and nucleus loot). Everything here
      * belongs to one mining slice and is never plain mining.
      */
-    fun addToMiningSlice(slice: String, key: String, amount: Long) {
-        if (amount <= 0) return
-        val types = subTypes(Activity.MINING) ?: return
-        val bucket = types.getOrPut(slice) { BucketData() }
-        bucket.sessionItems.merge(key, amount, Long::plus)
-        bucket.totalItems.merge(key, amount, Long::plus)
-        creditMining(key, amount)
-        saveContentChange()
-    }
-
-    private data class Credit(var amount: Long, val atMs: Long)
-
-    private const val CREDIT_TTL_MS = 60_000L
-    private const val RECALL_MS = 5_000L
-
-    private val credits = mutableMapOf<String, Credit>()
-    private val recentMiningAdds = ArrayDeque<ItemCredit>()
-
-    /** Removes up to [amount] of a key that was already booked from chat, returns how many it took. */
-    private fun consumeCredit(key: String, amount: Long): Long {
-        val credit = credits[key] ?: return 0
-        if (System.currentTimeMillis() - credit.atMs > CREDIT_TTL_MS) {
-            credits.remove(key)
-            return 0
-        }
-        val taken = minOf(amount, credit.amount)
-        credit.amount -= taken
-        if (credit.amount <= 0) credits.remove(key)
-        return taken
-    }
-
-    private fun creditMining(key: String, amount: Long) {
-        var left = amount
-        val now = System.currentTimeMillis()
-
-        // The inventory scan may have already seen the items (chat and pickup race), so pull the
-        // count back out of plain mining before falling back to a voucher for future pickups.
-        while (left > 0) {
-            val index = recentMiningAdds.indexOfLast {
-                it.key == key && it.remaining > 0L && now - it.atMs <= RECALL_MS
-            }
-            if (index < 0) break
-            left -= reverseCredit(recentMiningAdds[index], left)
-            if (recentMiningAdds[index].remaining == 0L) recentMiningAdds.removeAt(index)
-        }
-        val carried = credits[key]?.takeIf { now - it.atMs <= CREDIT_TTL_MS }?.amount ?: 0L
-        if (left > 0) credits[key] = Credit(carried + left, now)
-    }
-
-    private fun rememberMiningAdd(credit: ItemCredit) {
-        recentMiningAdds.addLast(credit)
-        while (recentMiningAdds.isNotEmpty() && credit.atMs - recentMiningAdds.first().atMs > RECALL_MS) {
-            recentMiningAdds.removeFirst()
-        }
+    internal fun addToMiningSlice(scope: TrackingScope, slice: String, key: String, amount: Long): ItemCredit? {
+        if (TrackingEnvironment.captureScope != scope || amount <= 0) return null
+        return recordItem(Activity.MINING, key, amount, slice, null, scope, ItemOrigin.MINING_REWARD)
     }
 
     /** Reverses the units accepted from a specific pickup, even if the visible slice changed. */
-    fun reverseCredit(credit: ItemCredit, amount: Long): Long {
-        val taken = minOf(credit.remaining, amount)
-        if (taken <= 0L) return 0L
+    internal data class Reversal(val consumed: Long, val session: Long, val total: Long)
+
+    /** Client-thread transaction for one item in one pair of live views. Preflight every
+     * original receipt before changing either balance, including after manual edits. */
+    internal fun reverseDeliveryGroup(parts: Map<ItemCredit, Long>): Boolean =
+        reverseSettledDeliveryGroup(parts, allowClosing = false)
+
+    internal fun reverseSettledDeliveryGroup(parts: Map<ItemCredit, Long>, allowClosing: Boolean): Boolean {
+        val first = parts.keys.firstOrNull() ?: return false
+        val bucket = first.bucket
+        val key = first.key
+        var total = 0L
+        for ((credit, quantity) in parts) {
+            if (credit.bucket !== bucket || credit.key != key || !credit.isCurrentForDelivery(allowClosing) ||
+                quantity !in 1..(credit.remaining + credit.edited) || quantity > Long.MAX_VALUE - total) return false
+            total += credit.debitFor(quantity)
+        }
+        if ((bucket.sessionItems[key] ?: 0L) < total || (bucket.totalItems[key] ?: 0L) < total) return false
+        subtract(bucket.sessionItems, key, total)
+        subtract(bucket.totalItems, key, total)
+        for ((credit, quantity) in parts) credit.consume(quantity)
+        saveContentChange(first.scope)
+        return true
+    }
+
+    internal fun reverseCredit(credit: ItemCredit, amount: Long): Reversal =
+        reverseSettledCredit(credit, amount, allowClosing = false)
+
+    internal fun reverseSettledCredit(credit: ItemCredit, amount: Long, allowClosing: Boolean): Reversal {
+        val scope = credit.scope
+        if (!canWrite(scope, allowClosing)) return Reversal(0, 0, 0)
+        val consumed = minOf(credit.remaining + credit.edited, amount)
+        val taken = credit.debitFor(consumed)
+        if (consumed <= 0L) return Reversal(0, 0, 0)
         val bucket = credit.bucket
         val sessionMatches = bucket.sessionRevision == credit.sessionRevision
         val totalMatches = bucket.totalRevision == credit.totalRevision
-        if (sessionMatches) subtract(bucket.sessionItems, credit.key, taken)
-        if (totalMatches) subtract(bucket.totalItems, credit.key, taken)
-        credit.remaining -= taken
-        if (sessionMatches || totalMatches) saveContentChange()
-        return taken
+        val session = if (sessionMatches) subtract(bucket.sessionItems, credit.key, taken) else 0L
+        val total = if (totalMatches) subtract(bucket.totalItems, credit.key, taken) else 0L
+        credit.consume(consumed)
+        if (sessionMatches || totalMatches) saveContentChange(scope)
+        return Reversal(consumed, session, total)
     }
 
-    private fun subtract(items: MutableMap<String, Long>, key: String, amount: Long) {
-        val current = items[key] ?: return
+    private fun subtract(items: MutableMap<String, Long>, key: String, amount: Long): Long {
+        val current = items[key] ?: return 0L
         val left = current - amount
         if (left <= 0) items.remove(key) else items[key] = left
+        return minOf(current.coerceAtLeast(0L), amount)
     }
 
     fun currentView(): ProfitView? {
-        val activity = ActivityBucket.current ?: return null
-        return view(activity)
+        val target = currentTarget() ?: return null
+        return view(target.activity)
     }
 
     internal fun elapsedSeconds(target: TrackerViewTarget): Long = costBuckets(target.activity, target.filter)
@@ -442,24 +497,110 @@ object BucketLedger {
             if (target.mode == TrackerViewMode.SESSION) bucket.sessionElapsedSeconds else bucket.totalElapsedSeconds
         }
 
+    // Convert only in the read model. Pickup matching and all persisted keys retain their tiers.
+    private val enchantedOres = listOf("ENCHANTED_TUNGSTEN", "ENCHANTED_UMBER", "ENCHANTED_TITANIUM")
+
+    private fun valueItems(
+        activity: Activity, entries: Map<String, Long>, filter: String, total: Boolean,
+    ): List<ItemLine> {
+        if (activity == Activity.MINING && filter == ALL) {
+            val normal = data()?.miningTypes?.get(ActivityBucket.MINING_NORMAL)
+            val slices = costBuckets(activity, ALL).flatMap { bucket ->
+                valueItems(activity, if (total) bucket.totalItems else bucket.sessionItems,
+                    if (bucket === normal) ActivityBucket.MINING_NORMAL else ActivityBucket.MINING_CORPSE, total)
+            }
+            return slices.groupBy { it.key }.values.map { group ->
+                val parts = mutableMapOf<String, Long>()
+                if (group.any { it.fine != null }) for (line in group) {
+                    for ((key, quantity) in line.fine?.stacks ?: mapOf(line.key to line.amount))
+                        parts.merge(key, quantity, Long::plus)
+                }
+                group.first().copy(amount = group.sumOf { it.amount }, value = group.sumOf { it.value },
+                    fine = parts.takeIf { it.isNotEmpty() }?.let(::FineQuantity))
+            }
+        }
+        val rows = mutableListOf<ItemLine>()
+        fun addRow(key: String, amount: Long, fine: FineQuantity? = null) {
+            val price = if (activity == Activity.RIFT) null else unitPrice(key)
+            rows.add(ItemLine(displayName(key), key, amount, price, (price ?: 0.0) * amount, fine))
+        }
+
+        val mining = entries.takeIf { activity == Activity.MINING && filter == ActivityBucket.MINING_NORMAL }
+        val quantities = entries.toMutableMap()
+        val converted = mutableMapOf<String, FineQuantity>()
+        if (mining != null) for (product in enchantedOres) {
+            val (ore, ratio) = ItemTable.compactionRecipe(product) ?: continue
+            val raw = mining[ore] ?: continue
+            val crafted = raw / ratio
+            if (crafted <= 0) continue
+            val remaining = quantities.getValue(ore) - crafted * ratio
+            if (remaining == 0L) quantities.remove(ore) else quantities[ore] = remaining
+            quantities.merge(product, crafted, Long::plus)
+            converted[product] = FineQuantity(buildMap {
+                put(ore, crafted * ratio)
+                entries[product]?.let { put(product, it) }
+            })
+        }
+        val gems = mutableMapOf<String, MutableMap<String, Long>>()
+        for ((key, amount) in quantities) {
+            if (activity == Activity.RIFT && key == COINS_KEY) continue
+            if (activity == Activity.MINING && key.endsWith("_GEM") &&
+                (key.startsWith("ROUGH_") || key.startsWith("FLAWED_") || key.startsWith("FINE_"))) {
+                val fine = "FINE_" + key.substringAfter('_')
+                if (ItemTable.getByKey(fine) != null) {
+                    gems.getOrPut(fine) { linkedMapOf() }[key] = amount
+                    continue
+                }
+            }
+            addRow(key, amount, converted[key])
+        }
+        for ((fine, stacks) in gems) {
+            val family = fine.removePrefix("FINE_")
+            val flawed = "FLAWED_$family"
+            val rough = "ROUGH_$family"
+            val flawedCount = stacks[flawed] ?: 0L
+            val roughCount = stacks[rough] ?: 0L
+
+            // Spend existing Flawed first. Only convert Rough needed for complete Fine gems.
+            val available = flawedCount + roughCount / 80
+            val crafted = available / 80
+            val usedFlawed = minOf(flawedCount, crafted * 80)
+            val usedRough = (crafted * 80 - usedFlawed) * 80
+            val quantity = (stacks[fine] ?: 0L) + crafted
+            if (quantity > 0) addRow(fine, quantity, FineQuantity(buildMap {
+                stacks[fine]?.let { put(fine, it) }
+                if (usedFlawed > 0) put(flawed, usedFlawed)
+                if (usedRough > 0) put(rough, usedRough)
+            }))
+            if (flawedCount > usedFlawed) addRow(flawed, flawedCount - usedFlawed)
+            if (roughCount > usedRough) addRow(rough, roughCount - usedRough)
+        }
+        return rows
+    }
+
     fun view(activity: Activity, filter: String = filterFor(activity)): ProfitView {
         val (entries, elapsedSeconds, bosses) = entries(activity, filter)
+        val rift = activity == Activity.RIFT
 
-        val items = entries.map { (key, amount) ->
-            val price = unitPrice(key)
-            ItemLine(
-                name = displayName(key),
-                key = key,
-                amount = amount,
-                unitPrice = price,
-                value = (price ?: 0.0) * amount,
-            )
-        }.sortedWith(compareByDescending<ItemLine> { it.unitPrice != null }.thenByDescending { it.value })
+        val itemRows = valueItems(activity, entries, filter, viewMode == TrackerViewMode.TOTAL)
+        val items = if (rift) itemRows else itemRows.sortedWith(compareByDescending<ItemLine> { it.unitPrice != null }.thenByDescending { it.value })
 
-        val totalValue = items.sumOf { it.value }
+        val totalValue = if (rift) 0.0 else items.sumOf { it.value }
         val hours = elapsedSeconds / 3600.0
-        val perHour = if (hours > 0.0) totalValue / hours else 0.0
+        val perHour = if (!rift && hours > 0.0) totalValue / hours else 0.0
         val showingSession = viewMode == TrackerViewMode.SESSION
+        if (rift) {
+            val bucket = data()?.rift
+            val tiers = (if (showingSession) bucket?.sessionRiftBossTiers else bucket?.totalRiftBossTiers).orEmpty()
+            val known = RiftBossTier.entries.filter { it != RiftBossTier.UNKNOWN }
+                .mapNotNull { tier -> tiers[tier.name]?.takeIf { it > 0 }?.let { tier.label to it } }
+            val unknown = (bosses - known.sumOf { it.second }).coerceAtLeast(0L)
+            return ProfitView(
+                activity, viewMode, items, totalValue, perHour, elapsedSeconds, unpricedTypes = 0,
+                bosses = bosses, filter = filter, showPerHour = false,
+                riftBossTiers = if (unknown > 0) known + (RiftBossTier.UNKNOWN.label to unknown) else known,
+            )
+        }
         val typeTotals = mutableMapOf<String, Long>()
         for (bucket in costBuckets(activity, filter)) {
             val source = if (showingSession) bucket.sessionCorpseTypes else bucket.totalCorpseTypes
@@ -491,11 +632,12 @@ object BucketLedger {
     }
 
     /**
-     * Whether a per-hour figure is meaningful for this slice: slayer and the Rift always are,
+     * Whether a per-hour figure is meaningful for this slice: Slayer always is,
      * mining only for plain mining, never for one-off nucleus or corpse runs.
      */
     private fun showPerHour(activity: Activity, filter: String): Boolean = when (activity) {
-        Activity.SLAYER, Activity.RIFT -> true
+        Activity.SLAYER -> true
+        Activity.RIFT -> false
         Activity.MINING -> filter == ActivityBucket.MINING_NORMAL
     }
 
@@ -504,34 +646,31 @@ object BucketLedger {
      * the chat menu shows the lifetime picture regardless of what the overlay is set to.
      */
     fun typeSummary(activity: Activity, type: String): Triple<Double, Long, Int> {
+        if (activity == Activity.RIFT) return Triple(0.0, data()?.rift?.totalElapsedSeconds ?: 0L, 0)
         // "All" is not a bucket of its own: it is every slice added together.
-        val buckets = if (type == ALL) {
-            costBuckets(activity, ALL)
-        } else {
-            listOf(subTypes(activity)?.get(type) ?: BucketData())
-        }
+        val buckets = costBuckets(activity, type)
 
-        var value = 0.0
-        var unpriced = 0
-        var seconds = 0L
+        val totals = mutableMapOf<String, Long>()
         for (bucket in buckets) {
-            for ((key, amount) in bucket.totalItems) {
-                val price = unitPrice(key)
-                if (price == null) unpriced++ else value += price * amount
-            }
-            seconds += bucket.totalElapsedSeconds
+            for ((key, amount) in bucket.totalItems) totals.merge(key, amount, Long::plus)
         }
-        return Triple(value, seconds, unpriced)
+        val rows = valueItems(activity, totals, type, total = true)
+        return Triple(rows.sumOf { it.value }, buckets.sumOf { it.totalElapsedSeconds }, rows.count { it.unitPrice == null })
     }
 
     /** Every bucket a cost has to be summed over for the given slice. */
     fun costBuckets(activity: Activity, filter: String): List<BucketData> {
+        val data = data() ?: return emptyList()
         val types = subTypes(activity)
-        if (types == null) return listOf(data().bucket(bucketName(activity)))
-        if (filter != ALL) return listOf(types[filter] ?: BucketData())
+        if (types == null) return listOf(data.bucket(activity.bucketKey))
+        if (filter != ALL) return types[filter]?.takeUnless {
+            activity == Activity.SLAYER && filter == SlayerType.RIFTSTALKER.questName
+        }?.let(::listOf) ?: emptyList()
         return buildList {
-            add(data().bucket(bucketName(activity)))
-            addAll(types.values)
+            add(data.bucket(activity.bucketKey))
+            for ((name, bucket) in types) {
+                if (activity != Activity.SLAYER || name != SlayerType.RIFTSTALKER.questName) add(bucket)
+            }
         }
     }
 
@@ -540,11 +679,19 @@ object BucketLedger {
      * arrives on some kills, so the caller passes the type it saw being fought.
      */
     fun addBossKill(type: String?) {
+        val scope = TrackingEnvironment.captureScope ?: return
         val key = type ?: return
-        val bucket = data().slayerTypeBucket(key)
+        if (key == SlayerType.RIFTSTALKER.questName) return
+        val bucket = storage(Activity.SLAYER, key, scope)
         bucket.sessionBosses += 1
         bucket.totalBosses += 1
-        saveContentChange()
+        saveContentChange(scope)
+    }
+
+    internal fun addRiftBossKill(scope: TrackingScope, tier: RiftBossTier) {
+        if (TrackingEnvironment.captureScope != scope) return
+        storage(Activity.RIFT, null, scope).recordRiftBoss(tier)
+        saveContentChange(scope)
     }
 
     /**
@@ -554,8 +701,9 @@ object BucketLedger {
      * breath as the loot arrives, and a scan that lands while the corpse UI is open skips
      * the removal entirely, which is how three opened corpses once produced two key costs.
      */
-    fun addCorpseOpened(corpseType: String?, slice: String = ActivityBucket.MINING_CORPSE) {
-        val bucket = data().miningTypeBucket(slice)
+    fun addCorpseOpened(scope: TrackingScope, corpseType: String?) {
+        if (TrackingEnvironment.captureScope != scope) return
+        val bucket = storage(Activity.MINING, ActivityBucket.MINING_CORPSE, scope)
         bucket.sessionCorpses += 1
         bucket.totalCorpses += 1
         val type = corpseType?.lowercase()?.takeIf { it.isNotBlank() }
@@ -563,19 +711,33 @@ object BucketLedger {
             bucket.sessionCorpseTypes.merge(type, 1L, Long::plus)
             bucket.totalCorpseTypes.merge(type, 1L, Long::plus)
         }
-        saveContentChange()
+        saveContentChange(scope)
     }
 
     /** Edits both counters in the displayed slice, bounded by the quantity in the selected mode. */
     fun editItem(target: TrackerViewTarget, key: String, delta: Long) {
+        val scope = TrackingEnvironment.refresh() ?: return
         if (!target.canEditItems || target != currentTarget() || delta == 0L) return
         val bucket = subTypes(target.activity)?.get(target.filter) ?: return
         val shown = itemsFor(bucket, target.mode)[key] ?: return
         if (shown <= 0L) return
         val change = delta.coerceAtLeast(-shown)
+        if (change < 0) {
+            var left = -change
+            val outstanding = liveCredits.keys.filter { it.bucket === bucket && it.key == key &&
+                it.remaining > 0 && it.totalRevision == bucket.totalRevision &&
+                (target.mode == TrackerViewMode.TOTAL || it.sessionRevision == bucket.sessionRevision) }
+            for (credit in outstanding.sortedByDescending { it.atMs }) {
+                val used = minOf(credit.remaining, left)
+                credit.remaining -= used
+                credit.edited += used
+                left -= used
+                if (left == 0L) break
+            }
+        }
         applyDelta(bucket.sessionItems, key, change)
         applyDelta(bucket.totalItems, key, change)
-        saveContentChange()
+        saveContentChange(scope)
     }
 
     private fun applyDelta(items: MutableMap<String, Long>, key: String, delta: Long) {
@@ -586,12 +748,19 @@ object BucketLedger {
     private fun itemsFor(bucket: BucketData, mode: TrackerViewMode): MutableMap<String, Long> =
         if (mode == TrackerViewMode.SESSION) bucket.sessionItems else bucket.totalItems
 
-    fun reset(target: TrackerViewTarget) {
+    fun reset(target: TrackerViewTarget): Boolean {
+        val scope = TrackingEnvironment.refresh() ?: return false
+        if (scope != target.scope) return false
+        var changed = false
         val now = System.currentTimeMillis()
+        if (target.activity == Activity.MINING && (target.filter == ALL || target.filter == ActivityBucket.MINING_NORMAL)) {
+            ActivityBucket.onMiningReset(scope)
+        }
         resetTimes[target] = now
         resetTimes[target.copy(mode = TrackerViewMode.SESSION)] = now
         for (bucket in costBuckets(target.activity, target.filter)) {
             if (target.mode == TrackerViewMode.TOTAL) {
+                changed = changed || bucket != BucketData()
                 bucket.totalElapsedSeconds = 0
                 bucket.totalItems.clear()
                 bucket.totalCosts.clear()
@@ -600,33 +769,81 @@ object BucketLedger {
                 bucket.totalBosses = 0
                 bucket.totalCorpses = 0
                 bucket.totalCorpseTypes.clear()
+                bucket.totalRiftBossTiers.clear()
                 bucket.totalRevision++
             }
-            clearSession(bucket)
+            changed = changed || bucket.hasSessionData()
+            bucket.clearSession()
             bucket.sessionRevision++
         }
-        saveContentChange()
+        contentRevision++
+        timeRevision++
+        if (changed) PersistentDataManager.markDirty(scope.env)
+        return true
     }
 
-    private fun resetAt(activity: Activity, slice: String?, mode: TrackerViewMode): Long {
-        val all = resetTimes[TrackerViewTarget(activity, ALL, mode)] ?: 0L
-        val specific = slice?.let { resetTimes[TrackerViewTarget(activity, it, mode)] } ?: 0L
+    internal fun acceptsTotal(target: ActivityBucket.PickupTarget, at: Long) =
+        at >= resetAt(target.scope, target.activity, target.slice, TrackerViewMode.TOTAL)
+
+    /** A pending observation can finish in Total after Session resets, but a later
+     * operation cannot consume it as a new delivery. */
+    internal fun deliveryCutoff(target: ActivityBucket.PickupTarget, observedAt: Long): Long {
+        if (resetTimes.isEmpty()) return Long.MAX_VALUE
+        val reset = resetAt(target.scope, target.activity, target.slice, TrackerViewMode.SESSION)
+        return if (observedAt < reset) reset - 1 else Long.MAX_VALUE
+    }
+
+    private fun resetAt(scope: TrackingScope, activity: Activity, slice: String?, mode: TrackerViewMode): Long {
+        val all = resetTimes[TrackerViewTarget(activity, ALL, mode, scope)] ?: 0L
+        val specific = slice?.let { resetTimes[TrackerViewTarget(activity, it, mode, scope)] } ?: 0L
         return maxOf(all, specific)
     }
 
-    internal fun recordSlayerCoinCost(slice: String, amount: Double, estimated: Boolean, receivedAtMs: Long) {
-        if (!amount.isFinite() || amount == 0.0 || receivedAtMs < resetAt(Activity.SLAYER, slice, TrackerViewMode.TOTAL)) return
-        val bucket = sliceStorage(Activity.SLAYER, slice)
-        if (receivedAtMs >= resetAt(Activity.SLAYER, slice, TrackerViewMode.SESSION)) {
+    internal fun recordItemCost(
+        scope: TrackingScope,
+        activity: Activity,
+        slice: String,
+        key: String,
+        amount: Int,
+        observedAt: Long,
+    ) = recordSettledItemCost(scope, activity, slice, key, amount, observedAt, allowClosing = false)
+
+    internal fun recordSettledItemCost(
+        scope: TrackingScope,
+        activity: Activity,
+        slice: String,
+        key: String,
+        amount: Int,
+        observedAt: Long,
+        allowClosing: Boolean,
+    ) {
+        if (!canWrite(scope, allowClosing) || amount <= 0) return
+        if (observedAt < resetAt(scope, activity, slice, TrackerViewMode.TOTAL)) return
+        val bucket = storage(activity, slice, scope)
+        if (observedAt >= resetAt(scope, activity, slice, TrackerViewMode.SESSION)) {
+            bucket.sessionCosts.merge(key, amount.toLong(), Long::plus)
+        }
+        bucket.totalCosts.merge(key, amount.toLong(), Long::plus)
+        Debug.decision("[cost] booked $key x$amount -> $slice")
+        saveContentChange(scope)
+    }
+
+    internal fun recordSlayerCoinCost(
+        scope: TrackingScope, slice: String, amount: Double, estimated: Boolean, receivedAtMs: Long,
+    ) {
+        if (TrackingEnvironment.captureScope != scope || slice == SlayerType.RIFTSTALKER.questName ||
+            !amount.isFinite() || amount == 0.0
+        ) return
+        if (receivedAtMs < resetAt(scope, Activity.SLAYER, slice, TrackerViewMode.TOTAL)) return
+        val bucket = storage(Activity.SLAYER, slice, scope)
+        if (receivedAtMs >= resetAt(scope, Activity.SLAYER, slice, TrackerViewMode.SESSION)) {
             bucket.sessionCoinsSpent += amount
             if (estimated) bucket.sessionEstimatedSlayerFees++
         }
         bucket.totalCoinsSpent += amount
         if (estimated) bucket.totalEstimatedSlayerFees++
-        saveContentChange()
+        saveContentChange(scope)
     }
-
-    private fun bucketName(activity: Activity): String = activity.bucketKey
 
     private fun bucketEntries(bucket: BucketData): Triple<Map<String, Long>, Long, Long> = when (viewMode) {
         TrackerViewMode.SESSION -> Triple(bucket.sessionItems, bucket.sessionElapsedSeconds, bucket.sessionBosses)
@@ -639,8 +856,8 @@ object BucketLedger {
      */
     private fun entries(activity: Activity, filter: String): Triple<Map<String, Long>, Long, Long> {
         val types = subTypes(activity)
-        if (types == null) return bucketEntries(data().bucket(bucketName(activity)))
-        if (filter != ALL) return bucketEntries(types[filter] ?: BucketData())
+        if (types == null) return bucketEntries(data()?.bucket(activity.bucketKey) ?: BucketData())
+        if (filter != ALL) return bucketEntries(costBuckets(activity, filter).firstOrNull() ?: BucketData())
 
         val merged = mutableMapOf<String, Long>()
         var elapsed = 0L
@@ -654,7 +871,12 @@ object BucketLedger {
         return Triple(merged, elapsed, bosses)
     }
 
-    private fun data() = PersistentDataManager.skbprofitrackerData
+    private fun data(): SkbData? = PersistentDataManager.activeData
+
+    private fun data(scope: TrackingScope): SkbData {
+        check(TrackingEnvironment.scope == scope)
+        return checkNotNull(data())
+    }
 
     /**
      * Market price first (bazaar, then lowest bin), NPC sell price as the last resort.

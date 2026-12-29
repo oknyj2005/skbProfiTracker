@@ -11,7 +11,7 @@ package com.skbprofitracker.capture
 class EssenceDeduper(
     private val repeatWindowMs: Long = REPEAT_WINDOW_MS,
 ) {
-    private data class Seen(val amount: Int, val atMs: Long)
+    private class Seen(val amount: Int, val atMs: Long)
 
     private val seen = mutableMapOf<String, Seen>()
     private var sawEssenceLastBar = false

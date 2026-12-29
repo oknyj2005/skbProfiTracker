@@ -7,10 +7,14 @@ internal class ResetConfirmation<T> {
         COMMAND(15_000L, true, true),
     }
 
-    private data class Pending<T>(val target: T, val id: Long, val expiresAt: Long, val method: Method)
+    private class Pending<T>(val target: T, val id: Long, val expiresAt: Long, val method: Method)
 
     private var pending: Pending<T>? = null
     private var nextId = 0L
+
+    fun clear() {
+        pending = null
+    }
 
     fun isArmed(target: T, method: Method, now: Long): Boolean =
         pending?.let { it.target == target && it.method == method && now <= it.expiresAt } == true

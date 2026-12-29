@@ -42,7 +42,7 @@ ORES = [
     ("Nether Quartz", "QUARTZ", "Enchanted Nether Quartz", "ENCHANTED_QUARTZ", 160),
     ("Obsidian", "OBSIDIAN", "Enchanted Obsidian", "ENCHANTED_OBSIDIAN", 160),
     ("Cobblestone", "COBBLESTONE", "Enchanted Cobblestone", "ENCHANTED_COBBLESTONE", 160),
-    ("Sulphur", "SULPHUR", "Enchanted Sulphur", "ENCHANTED_SULPHUR", 160),
+    ("Sulphur", "SULPHUR_ORE", "Enchanted Sulphur", "ENCHANTED_SULPHUR", 160),
 ]
 
 # (display name, price key)
@@ -155,6 +155,28 @@ FIXED_BOOKS = [
 ]
 
 ROW = re.compile(r"^\|\s*(.+?)\s*\|\s*`([^`]+)`\s*\|\s*(BZ|LBIN|ALPHA)\s*\|")
+SLAYER_SECTIONS = {
+    "Revenant Horror", "Tarantula Broodfather", "Sven Packmaster",
+    "Voidgloom Seraph", "Inferno Demonlord", "Riftstalker Bloodfiend",
+}
+FRAGMENT_SOURCES = {
+    "REVENANT_FRAGMENT": "Revenant Horror",
+    "TARANTULA_FRAGMENT": "Tarantula Broodfather",
+    "SVEN_FRAGMENT": "Sven Packmaster",
+    "VOIDGLOOM_FRAGMENT": "Voidgloom Seraph",
+    "INFERNO_FRAGMENT": "Inferno Demonlord",
+}
+# Shared resources keep their normal source and price metadata. These sources also yield the
+# listed items directly or via the player's compactor.
+SHARED_LOOT_SOURCES = {
+    "Tarantula Broodfather": ("ESSENCE_SPIDER",),
+    "Sven Packmaster": ("ESSENCE_FOREST",),
+    "Voidgloom Seraph": ("ESSENCE_DRAGON",),
+
+    "Revenant Horror": ("ESSENCE_UNDEAD", "GOLD_INGOT", "ENCHANTED_GOLD"),  # Golden Ghoul.
+    "Inferno Demonlord": ("ESSENCE_CRIMSON", "FLAWED_OPAL_GEM", "FINE_OPAL_GEM", "FLAWLESS_OPAL_GEM", "SULPHUR_ORE", "ENCHANTED_SULPHUR"),
+    "Mining": ("BLAZE_ROD", "LITTLEFOOT_FLUFF"),  # Bal's Bald Blazes and Littlefoot.
+}
 
 NEU_ITEMS = ROOT / "data" / "neu_min" / "items"
 NEU_COLORS = ROOT / "data" / "neu_colors.json"
@@ -171,7 +193,10 @@ RARITY_COLORS = {
     "VERY SPECIAL": "§c",
 }
 
-BOOK_LEVEL_COLORS = {1: "§f", 2: "§f", 3: "§f", 4: "§f", 5: "§a", 6: "§9"}
+BOOK_LEVEL_COLORS = {
+    1: "§f", 2: "§f", 3: "§f", 4: "§f", 5: "§a",
+    6: "§9", 7: "§5", 8: "§6", 9: "§d", 10: "§d",
+}
 
 GEM_TIER_COLORS = {"Rough": "§f", "Flawed": "§a", "Fine": "§9", "Flawless": "§5"}
 
@@ -249,16 +274,21 @@ def color_for(item: dict, colors: dict[str, str]) -> str | None:
 
 def slayer_rows() -> list[dict]:
     items: list[dict] = []
-    seen: set[str] = set()
+    source = None
     for line in SLAYER_DOC.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            section = line.removeprefix("## ")
+            if section.startswith("狼 Slayer V 和 Slayer Fragments"):
+                source = "Sven Packmaster"
+            else:
+                source = section if section in SLAYER_SECTIONS else None
         match = ROW.match(line)
         if not match:
             continue
         name, key = match.group(1), match.group(2)
-        if name in seen:
-            continue
-        seen.add(name)
-        items.append({"name": name, "key": key})
+        if source is None:
+            raise ValueError(f"No loot source for {name} ({key})")
+        items.append({"name": name, "key": key, "source": FRAGMENT_SOURCES.get(key, source)})
     return items
 
 
@@ -288,15 +318,16 @@ def mining_rows() -> list[dict]:
     for name, key in MINING_SINGLES:
         items.append({"name": name, "key": key})
     for name, key in CORPSE_EXTRAS:
-        items.append({"name": name, "key": key})
+        items.append({"name": name, "key": key, "source": "Corpse"})
     for name, key in FIXED_BOOKS:
-        items.append({"name": name, "key": key})
+        source = "Corpse" if key == "ENCHANTMENT_ICE_COLD_1" else "Inferno Demonlord"
+        items.append({"name": name, "key": key, "source": source})
     for name, key in ESSENCES:
         items.append({"name": name, "key": key})
     for name, key in MINING_CONSUMABLES:
-        items.append({"name": name, "key": key})
+        items.append({"name": name, "key": key, "source": None})
     for name, key in COST_ITEMS:
-        items.append({"name": name, "key": key})
+        items.append({"name": name, "key": key, "source": None})
     return items
 
 
@@ -320,18 +351,27 @@ def main() -> int:
     known = set(json.loads(BAZAAR.read_text(encoding="utf-8"))["products"])
     merged: list[dict] = []
     seen: set[str] = set()
+    sources: dict[str, set[str]] = {}
     for item in slayer_rows() + mining_rows():
+        source = item.pop("source", "Mining")
+        if source is not None:
+            sources.setdefault(source, set()).add(item["key"])
         if item["name"] in seen:
             continue
         seen.add(item["name"])
         merged.append(item)
     items = merged
+    known_keys = {item["key"] for item in items}
+    for source, keys in SHARED_LOOT_SOURCES.items():
+        if missing_keys := set(keys) - known_keys:
+            raise ValueError(f"Undefined shared loot keys for {source}: {sorted(missing_keys)}")
+        sources[source].update(keys)
 
     colors = neu_colors()
     colored = 0
     uncoloured: list[str] = []
     for item in items:
-        color = color_for(item, colors)
+        color = "§6" if item["key"] == "ENCHANTED_BOOK_BUNDLE_THE_ONE" else color_for(item, colors)
         if color:
             item["color"] = color
             colored += 1
@@ -344,6 +384,8 @@ def main() -> int:
     npc_prices = hypixel_npc_prices()
     with_npc = 0
     for item in items:
+        if item["key"] == "ENCHANTED_BOOK_BUNDLE_THE_ONE":
+            continue
         npc = npc_prices.get(item["key"].split(";")[0])
         if npc:
             item["npc"] = npc
@@ -358,7 +400,8 @@ def main() -> int:
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(
-        json.dumps({"items": items}, indent=2, ensure_ascii=False) + "\n",
+        json.dumps({"items": items, "lootSources": {source: sorted(keys) for source, keys in sources.items()}},
+                   indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
         newline="\n",
     )

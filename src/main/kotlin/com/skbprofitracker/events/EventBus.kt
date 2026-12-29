@@ -1,42 +1,32 @@
 package com.skbprofitracker.events
 
-import com.skbprofitracker.events.models.ActionBarCancellableEvent
+import com.skbprofitracker.environment.TrackingEnvironment
 import com.skbprofitracker.events.models.ActionBarEvent
-import com.skbprofitracker.events.models.ChatCancellableEvent
 import com.skbprofitracker.events.models.ChatEvent
 import com.skbprofitracker.events.models.ClientTickEvent
 import com.skbprofitracker.events.models.GameClosedEvent
-import com.skbprofitracker.events.models.GameStartedEvent
 import com.skbprofitracker.events.models.GuiClosedEvent
-import com.skbprofitracker.events.models.ArmorStandDespawnedEvent
-import com.skbprofitracker.events.models.ItemEntityLoadedEvent
-import com.skbprofitracker.events.models.OwnFishingHookDespawnedEvent
 import com.skbprofitracker.events.models.WorldChangedEvent
-import com.skbprofitracker.events.models.ItemTooltipRenderedEvent
-import com.skbprofitracker.events.models.ScreenBeforeInitEvent
 import com.skbprofitracker.utils.Debug
-import com.skbprofitracker.utils.ChatUtils.getFormattedString
 import com.skbprofitracker.utils.ChatUtils.getUnformattedString
 import kotlin.reflect.KClass
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
+import net.minecraft.client.gui.screens.inventory.AbstractSignEditScreen
 import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents as ClientWorldEvents
-import net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback
-import net.minecraft.world.entity.item.ItemEntity
-import net.minecraft.world.entity.decoration.ArmorStand
-import net.minecraft.world.entity.projectile.FishingHook
 
 object EventBus {
     private val subscribers = mutableMapOf<KClass<*>, MutableList<(Any) -> Unit>>()
+    private val captureEvents = mutableSetOf<KClass<*>>()
 
     fun publish(event: Any) {
+        if (event::class in captureEvents) TrackingEnvironment.refresh()
         // Chat handlers run inside the packet handler: an exception escaping from here makes
         // vanilla drop the connection ("Failed to handle packet ... disconnecting"), so every
         // subscriber is isolated and only logged.
@@ -55,36 +45,28 @@ object EventBus {
         callbacks.add(callback as (Any) -> Unit)
     }
 
+    fun <T : Any> subscribeCapture(eventType: KClass<T>, callback: (T) -> Unit) {
+        captureEvents.add(eventType)
+        subscribe(eventType) { event ->
+            if (!Minecraft.getInstance().isSameThread) return@subscribe
+            val scope = TrackingEnvironment.captureScope ?: return@subscribe
+            if (event !is GuiClosedEvent || event.openedOn == scope) callback(event)
+        }
+    }
+
     fun init() {
         ClientReceiveMessageEvents.ALLOW_GAME.register { message, isOverlay ->
+            val unformatted = message.getUnformattedString()
             if (isOverlay) {
-                val formatted = message.getFormattedString()
-                val unformatted = message.getUnformattedString()
-                publish(ActionBarEvent(message, formatted, unformatted))
-
-                val cancellableEvent = ActionBarCancellableEvent(message, formatted, unformatted, false)
-                publish(cancellableEvent)
-                !cancellableEvent.isCancelled
+                publish(ActionBarEvent(unformatted))
             } else {
-                val formatted = message.getFormattedString()
-                val unformatted = message.getUnformattedString()
-                publish(ChatEvent(message, formatted, unformatted))
-
-                val cancellableEvent = ChatCancellableEvent(message, formatted, unformatted, false)
-                publish(cancellableEvent)
-                !cancellableEvent.isCancelled
+                publish(ChatEvent(message, unformatted))
             }
-        }
-
-        ItemTooltipCallback.EVENT.register { stack, _, _, lines ->
-            publish(ItemTooltipRenderedEvent(stack, lines))
-        }
-
-        ScreenEvents.BEFORE_INIT.register { _, screen, _, _ ->
-            publish(ScreenBeforeInitEvent(screen))
+            true
         }
 
         ScreenEvents.AFTER_INIT.register { _, screen, _, _ ->
+            val openedOn = TrackingEnvironment.scope
             ScreenEvents.remove(screen).register {
                 val guiName = when (screen) {
                     is ChatScreen -> "Chat"
@@ -93,7 +75,7 @@ object EventBus {
                     else -> screen.title.getUnformattedString().takeIf { it.contains("sack", ignoreCase = true) }
                         ?: screen.javaClass.getSimpleName()
                 }
-                publish(GuiClosedEvent(guiName))
+                publish(GuiClosedEvent(guiName, openedOn, screen is AbstractSignEditScreen))
             }
 
         }
@@ -106,32 +88,8 @@ object EventBus {
             publish(GameClosedEvent())
         }
 
-        ClientLifecycleEvents.CLIENT_STARTED.register { _ ->
-            publish(GameStartedEvent())
-        }
-
         ClientWorldEvents.AFTER_CLIENT_LEVEL_CHANGE.register { mc, world ->
             publish(WorldChangedEvent(mc, world))
-        }
-
-        ClientEntityEvents.ENTITY_LOAD.register { entity, _ ->
-            when (entity) {
-                is ItemEntity -> publish(ItemEntityLoadedEvent(entity))
-                else -> { }
-            }
-        }
-
-        ClientEntityEvents.ENTITY_UNLOAD.register { entity, _ ->
-            when (entity) {
-                is ArmorStand -> publish(ArmorStandDespawnedEvent(entity))
-                is FishingHook -> {
-                    val player = Minecraft.getInstance().player
-                    if (player != null && entity.playerOwner == player) {
-                        publish(OwnFishingHookDespawnedEvent())
-                    }
-                }
-                else -> { }
-            }
         }
     }
 }

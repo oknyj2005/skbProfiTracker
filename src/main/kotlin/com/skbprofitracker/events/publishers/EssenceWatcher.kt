@@ -1,6 +1,8 @@
 package com.skbprofitracker.events.publishers
 
 import com.skbprofitracker.capture.EssenceDeduper
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScopeChanged
 import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.models.ActionBarEvent
 import com.skbprofitracker.events.models.WorldChangedEvent
@@ -27,19 +29,20 @@ object EssenceWatcher {
     private val GAIN = Regex("\\+(?<amount>[\\d,]+)\\s+(?<name>[A-Za-z' ]+?Essence)\\b")
 
     private val deduper = EssenceDeduper()
-    private data class FossilTarget(val block: String, val atMs: Long)
+    private class FossilTarget(val block: String, val atMs: Long)
     private val fossilTargets = mutableMapOf<Long, FossilTarget>()
 
     fun init() {
-        EventBus.subscribe(ActionBarEvent::class, ::onActionBar)
-        EventBus.subscribe(WorldChangedEvent::class) {
+        EventBus.subscribeCapture(ActionBarEvent::class, ::onActionBar)
+        EventBus.subscribe(WorldChangedEvent::class) { fossilTargets.clear() }
+        EventBus.subscribe(TrackingScopeChanged::class) {
             deduper.clear()
             fossilTargets.clear()
         }
     }
 
     fun observeFossilTarget(pos: BlockPos, state: BlockState) {
-        if (!Debug.verbose) return
+        if (!Debug.verbose || !TrackingEnvironment.checkCapture()) return
         if (!ActivityBucket.world.contains("mineshaft", ignoreCase = true) &&
             !ActivityBucket.zone.contains("mineshaft", ignoreCase = true)
         ) return
@@ -54,7 +57,7 @@ object EssenceWatcher {
     }
 
     fun observeFossilBlockUpdate(pos: BlockPos, state: BlockState) {
-        if (!Debug.verbose) return
+        if (!Debug.verbose || !TrackingEnvironment.checkCapture()) return
         val target = fossilTargets[pos.asLong()] ?: return
         val now = System.currentTimeMillis()
         val block = BuiltInRegistries.BLOCK.getKey(state.block).path

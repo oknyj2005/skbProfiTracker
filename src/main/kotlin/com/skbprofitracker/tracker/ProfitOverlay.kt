@@ -1,10 +1,12 @@
 package com.skbprofitracker.tracker
 
 import com.skbprofitracker.SkbMod
+import com.skbprofitracker.environment.Environment
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScopeChanged
 import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.models.ClientTickEvent
 import com.skbprofitracker.features.commands.SkbProfitCommand
-import com.skbprofitracker.features.overlays.base.TrackerViewMode
 import com.skbprofitracker.items.ItemColors
 import com.skbprofitracker.items.ItemTable
 import com.skbprofitracker.price.PriceCache
@@ -22,6 +24,8 @@ import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.network.chat.Component
 import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -33,10 +37,15 @@ import kotlin.math.abs
  * names and carries no rarity prefix.
  */
 object ProfitOverlay {
+    private val countFormat = DecimalFormat("#,##0", DecimalFormatSymbols.getInstance(Locale.US))
+    private val rateFormat = DecimalFormat("#,##0.0", DecimalFormatSymbols.getInstance(Locale.US))
     private const val MAX_VISIBLE_ITEMS = 10
 
-    /** Rows cheaper than this are not worth a line of their own; they fold into "Other items". */
-    private const val HIDE_CHEAPER_THAN = 1_000_000.0
+    /** Rows at or below this value are not worth a line of their own; they fold into "Other items". */
+    private const val DETAIL_THRESHOLD = 1_000_000.0
+    private val riftPriority = listOf(
+        "DYE_SANGRIA", "ENCHANTED_BOOK_BUNDLE_THE_ONE", "UNFANGED_VAMPIRE_PART", "MCGRUBBER_BURGER",
+    )
 
     private const val GRAY = "§7"
     private const val WHITE = "§f"
@@ -48,6 +57,12 @@ object ProfitOverlay {
     private const val RESET = "§r"
 
     private val gui = SkbGui()
+    private val defaultSample = listOf(
+        "${WHITE}Mining profit tracker ${GRAY}[Session]",
+        "${GRAY}- ${WHITE}12.5${GRAY}x §9Fine Sapphire  ${GOLD}240k",
+        "${AQUA}Profit: ${GOLD}18.2M ${GRAY}(${GOLD}24.1M${GRAY}/h)",
+        "${AQUA}Elapsed time: ${WHITE}2m 28s",
+    )
 
     private var displayedTarget: TrackerViewTarget? = null
     private var displayedState: PanelState? = null
@@ -60,6 +75,7 @@ object ProfitOverlay {
         val prices: Long,
         val colors: Long,
         val priceMode: PriceMode,
+        val expandedRiftItems: Boolean,
     )
 
     private data class PanelState(
@@ -72,10 +88,11 @@ object ProfitOverlay {
         val selectorOpen: Boolean,
     )
 
-    private data class Valuation(val key: ValuationKey, val view: ProfitView, val costs: CostView, val rows: ItemRows)
+    private class Valuation(val key: ValuationKey, val view: ProfitView, val costs: CostView?, val rows: ItemRows)
 
     /** Whether the slice picker is expanded inside the panel. */
     private var selectorOpen = false
+    private var expandedGem: String? = null
 
     fun init() {
         gui.setCoordsDataKey("skbprofit_profit")
@@ -83,25 +100,18 @@ object ProfitOverlay {
             // There is no settings toggle for this overlay: it is always "enabled".
             // MoveGuis filters out GUIs without a settings key, which is why /skbprofit gui was empty.
             .setSettingsKey { true }
-            .setSampleLines(
-                listOf(
-                    "${WHITE}Mining profit tracker ${GRAY}[Session]",
-                    "${GRAY}- ${WHITE}12${GRAY}x ${AQUA}Flawed Sapphire  ${GOLD}3.7k",
-                    "${GRAY}- ${WHITE}4 601${GRAY}x ${WHITE}Rough Sapphire  ${GOLD}2.3k",
-                    "${AQUA}Profit: ${GOLD}18.2M ${GRAY}(${GOLD}24.1M${GRAY}/h)",
-                    "${AQUA}Elapsed time: ${WHITE}2m 28s",
-                )
-            )
-            .setCondition { ActivityBucket.current != null }
+            .setSampleLines(defaultSample)
+            .setCondition { BucketLedger.currentTarget() != null }
 
+        EventBus.subscribe(TrackingScopeChanged::class) { clear() }
         EventBus.subscribe(ClientTickEvent::class) { onClientTick() }
         ScreenEvents.AFTER_INIT.register { _, screen, _, _ ->
             if (screen is InventoryScreen || screen is ChatScreen) {
                 ScreenMouseEvents.allowMouseClick(screen).register { current, click ->
-                    !gui.click(current, click)
+                    !TrackingEnvironment.checkCapture() || !gui.click(current, click)
                 }
                 ScreenMouseEvents.allowMouseScroll(screen).register { current, mouseX, mouseY, _, vertical ->
-                    displayedTarget != BucketLedger.currentTarget() || !gui.scrollRows(current, mouseX, mouseY, vertical)
+                    !TrackingEnvironment.checkCapture() || displayedTarget != BucketLedger.currentTarget() || !gui.scrollRows(current, mouseX, mouseY, vertical)
                 }
             }
         }
@@ -111,21 +121,31 @@ object ProfitOverlay {
         displayedState = null
     }
 
+    private fun clear() {
+        selectorOpen = false
+        gui.clearLines()
+        gui.setSampleLines(defaultSample)
+        displayedTarget = null
+        displayedState = null
+        valuation = null
+        header = emptyList()
+    }
+
     private fun onClientTick() {
         val now = System.currentTimeMillis()
         val target = BucketLedger.currentTarget()
+        if (target != displayedTarget) expandedGem = null
         if (target?.activity != displayedTarget?.activity) selectorOpen = false
         if (target == null) {
-            if (displayedTarget == null) return
-            gui.clearLines()
-            displayedTarget = null
-            displayedState = null
-            valuation = null
-            header = emptyList()
+            if (displayedTarget != null) clear()
             return
         }
 
-        val key = ValuationKey(target, BucketLedger.contentRevision, PriceCache.revision, ItemColors.revision, BucketLedger.priceMode)
+        val rift = target.activity == Activity.RIFT
+        val key = ValuationKey(
+            target, BucketLedger.contentRevision, if (rift) 0L else PriceCache.revision, ItemColors.revision,
+            if (rift) PriceMode.INSTA_SELL else BucketLedger.priceMode, rift && selectorOpen,
+        )
         val inCrystalHollows = target.activity == Activity.MINING && ActivityBucket.isCrystalHollowsArea()
         val state = PanelState(
             key, BucketLedger.timeRevision, ActivityBucket.isMiningPausedInUi(),
@@ -139,18 +159,19 @@ object ProfitOverlay {
 
         val values = valuation?.takeIf { it.key == key } ?: run {
             val view = BucketLedger.view(target.activity, target.filter)
-            val costs = CostLedger.view(target.activity, target.mode, key.priceMode, target.filter)
-            Valuation(key, view, costs, buildItemRows(view, target))
+            val costs = if (rift) null else CostLedger.view(target.activity, target.mode, key.priceMode, target.filter)
+            val rows = if (rift) buildRiftItemRows(view, target, key.expandedRiftItems) else buildItemRows(view, target)
+            Valuation(key, view, costs, rows)
         }
         val elapsed = BucketLedger.elapsedSeconds(target)
-        val view = values.view.copy(elapsedSeconds = elapsed, perHour = hourly(values.view.totalValue, elapsed))
-        val newHeader = if (previous?.valuationKey != key || previous.selectorOpen != state.selectorOpen) {
-            buildHeader(view, target)
-        } else {
-            header
+        val view = values.view.copy(elapsedSeconds = elapsed, perHour = if (rift) 0.0 else hourly(values.view.totalValue, elapsed))
+        val newHeader = when {
+            rift -> buildHeader(view, target) + riftStats(view, state)
+            previous?.valuationKey != key || previous.selectorOpen != state.selectorOpen -> buildHeader(view, target)
+            else -> header
         }
         // A market refresh may occur while the client is pricing the list. Retry with the new snapshot next tick.
-        if (PriceCache.revision != key.prices) return
+        if (!rift && PriceCache.revision != key.prices) return
         valuation = values
         header = newHeader
 
@@ -176,9 +197,10 @@ object ProfitOverlay {
             }
         )
         val items = values.rows
+        val footer = values.costs?.let { buildFooter(view, target, items.summary, it, state) } ?: listOfNotNull(items.summary)
         gui.setScrollableLines(
-            header, items.details, buildFooter(view, target, items.summary, values.costs, state),
-            MAX_VISIBLE_ITEMS, resetScroll = displayedTarget != target,
+            header, items.details, footer, MAX_VISIBLE_ITEMS,
+            resetScroll = displayedTarget != target || (rift && previous?.selectorOpen != state.selectorOpen),
         )
         displayedTarget = target
         displayedState = state
@@ -188,7 +210,7 @@ object ProfitOverlay {
     }
 
     private fun useControl(target: TrackerViewTarget, action: () -> Unit) {
-        if (BucketLedger.currentTarget() == target) action()
+        if (TrackingEnvironment.refresh() == target.scope && BucketLedger.currentTarget() == target) action()
         invalidate()
     }
 
@@ -217,18 +239,54 @@ object ProfitOverlay {
         } else {
             ""
         }
-        lines.add(LineInfo("${WHITE}$activityName profit tracker ${GRAY}[$modeName]$filterName"))
+        val alpha = if (target.scope.env == Environment.ALPHA) " §e[Alpha]" else ""
+        val title = if (view.activity == Activity.RIFT) "Rift Tracker" else "$activityName profit tracker"
+        lines.add(LineInfo("${WHITE}$title ${GRAY}[$modeName]$filterName$alpha"))
 
         // The picker sits right under the title so the item rows below are pushed down while it
         // is open, instead of the panel growing somewhere off the bottom of the list.
-        if (selectorOpen) appendSelector(lines, target)
+        if (split && selectorOpen) appendSelector(lines, target)
         return lines
     }
 
-    private data class ItemRows(
+    private class ItemRows(
         val details: List<LineInfo>,
         val summary: LineInfo?,
     )
+
+    private fun riftStats(view: ProfitView, state: PanelState): List<LineInfo> {
+        val breakdown = view.riftBossTiers.joinToString(" · ") { (tier, amount) -> "$tier: ${comma(amount)}" }
+        val suffix = if (breakdown.isEmpty()) "" else " ${GRAY}[$breakdown]"
+        val status = when {
+            state.paused -> " ${GRAY}[Paused]"
+            !state.counting -> " ${GRAY}[Idle]"
+            else -> ""
+        }
+        return listOf(
+            LineInfo("${AQUA}Active time: ${WHITE}${CommonUtils.formatTimeElapsed(view.elapsedSeconds.toInt())}$status"),
+            LineInfo("${AQUA}Bosses killed: ${WHITE}${comma(view.bosses)}$suffix"),
+        )
+    }
+
+    private fun buildRiftItemRows(view: ProfitView, target: TrackerViewTarget, expanded: Boolean): ItemRows {
+        val byKey = view.items.associateBy { it.key }
+        val other = view.items.filter { it.key !in riftPriority }
+        val shown = riftPriority.mapNotNull(byKey::get) +
+            if (expanded) other.sortedWith(compareByDescending<ItemLine> { it.amount }.thenBy { it.name }) else emptyList()
+        val details = shown.map { item ->
+            val name = if (item.key == "ENCHANTED_BOOK_BUNDLE_THE_ONE") "The One Bundle" else item.name
+            LineInfo("${GRAY}- ${WHITE}${count(item.amount)}${GRAY}x ${ItemColors.get(item.key)}$name")
+        }
+        val summary = other.takeIf { it.isNotEmpty() }?.let {
+            LineInfo(
+                "${GRAY}[${if (expanded) "-" else "+"}] ${WHITE}Other items ${GRAY}(${count(it.sumOf(ItemLine::amount))}x, ${it.size} types)",
+                onClick = { useControl(target) { selectorOpen = !selectorOpen } },
+            )
+        }
+        return ItemRows(details, summary)
+    }
+
+    private fun showDetail(item: ItemLine): Boolean = item.value > DETAIL_THRESHOLD
 
     private fun buildItemRows(view: ProfitView, target: TrackerViewTarget): ItemRows {
         val detailedItems = mutableListOf<ItemLine>()
@@ -237,7 +295,7 @@ object ProfitOverlay {
         var otherValue = 0.0
         for (item in view.items) {
             if (item.unitPrice == null) continue
-            if (item.value >= HIDE_CHEAPER_THAN) {
+            if (showDetail(item)) {
                 detailedItems.add(item)
             } else {
                 otherTypes++
@@ -248,9 +306,34 @@ object ProfitOverlay {
 
         // Measure the columns once for the entire list so they stay in place while scrolling.
         val layout = Table.layout(SkbMod.mc.font, detailedItems.map(::row), " ")
-        val details = layout.rows.mapIndexed { index, cells ->
-            val actions = if (target.canEditItems) buildActions(target, detailedItems[index]) else emptyList()
-            LineInfo.withCells(cells, layout.tableWidth, actions = actions)
+        val details = buildList {
+            layout.rows.forEachIndexed { index, cells ->
+                val item = detailedItems[index]
+                val fine = item.fine
+                val expanded = target.canEditItems && fine != null && expandedGem == item.key
+                val actions = when {
+                    !target.canEditItems -> emptyList()
+                    fine == null -> buildActions(target, item.key, item.amount)
+                    else -> listOf(LineAction(if (expanded) "${GRAY}[Close]" else "${GRAY}[Edit]") {
+                        useControl(target) {
+                            expandedGem = if (expanded) null else item.key
+                            valuation = null
+                        }
+                    })
+                }
+                val sources = fine?.stacks?.map { (key, amount) ->
+                    val name = ItemTable.getByKey(key)?.name?.removeSuffix(" Gemstone") ?: key
+                    key to "${WHITE}${count(amount)}${GRAY}x ${ItemColors.get(key)}$name"
+                }.orEmpty()
+                val tooltip = fine?.let {
+                    listOf(Component.literal("${count(item.amount)} × ${coins(item.unitPrice!!)}")) +
+                        sources.map { (_, text) -> Component.literal(text) }
+                }
+                add(LineInfo.withCells(cells, layout.tableWidth, tooltip = tooltip, actions = actions))
+                if (expanded) for ((key, text) in sources) {
+                    add(LineInfo("    $text", actions = buildActions(target, key, fine.stacks.getValue(key))))
+                }
+            }
         }
         val summary = if (otherTypes > 0) {
             LineInfo(
@@ -275,7 +358,7 @@ object ProfitOverlay {
         if (partial) {
             val missing = buildList {
                 for (item in view.items) {
-                    if (item.unitPrice == null) add(Component.literal("Loot: ${item.amount}x ${item.name}"))
+                    if (item.unitPrice == null) add(Component.literal("Loot: ${count(item.amount)}x ${item.name}"))
                 }
                 for (item in unpricedCosts) {
                     add(Component.literal("Cost: ${item.amount}x ${item.name}"))
@@ -298,7 +381,7 @@ object ProfitOverlay {
 
         // A slayer type without history would otherwise show the cost line of the combined
         // bucket next to a zero income: the numbers would contradict each other.
-        if (view.items.isEmpty() && view.elapsedSeconds == 0L && !hasCosts) {
+        if (view.items.isEmpty() && view.elapsedSeconds == 0L && !hasCosts && view.bosses == 0L && view.corpses == 0L) {
             lines.add(LineInfo("${GRAY}No data recorded for this type yet."))
             return lines
         }
@@ -369,7 +452,7 @@ object ProfitOverlay {
             lines.add(
                 LineInfo(
                     "${AQUA}Bosses killed: ${WHITE}${comma(view.bosses)} " +
-                        "${GRAY}(${WHITE}${DecimalFormat("#,##0.0").format(perHour)}${GRAY}/h)"
+                        "${GRAY}(${WHITE}${rateFormat.format(perHour)}${GRAY}/h)"
                 )
             )
         }
@@ -440,7 +523,7 @@ object ProfitOverlay {
         }
     }
 
-    private fun comma(value: Long): String = DecimalFormat("#,##0").format(value)
+    private fun comma(value: Long): String = countFormat.format(value)
 
     private fun row(item: ItemLine): List<String> {
         val name = ItemTable.getPetDisplayName(item.key)
@@ -455,11 +538,11 @@ object ProfitOverlay {
      * Editing is slice-local by design: `All` is a sum over slices, so a correction made there has
      * no bucket to land in. Pick the slice first, and `All` follows automatically.
      */
-    private fun buildActions(target: TrackerViewTarget, item: ItemLine): List<LineAction> {
+    private fun buildActions(target: TrackerViewTarget, key: String, amount: Long): List<LineAction> {
         return listOf(
-            LineAction("${GRAY}[${GREEN}+${GRAY}]") { editItem(target, item.key, 1L) },
-            LineAction("${GRAY}[${RED}-${GRAY}]") { editItem(target, item.key, -1L) },
-            LineAction("${GRAY}[${RED}x${GRAY}]") { editItem(target, item.key, -item.amount) },
+            LineAction("${GRAY}[${GREEN}+${GRAY}]") { editItem(target, key, 1L) },
+            LineAction("${GRAY}[${RED}-${GRAY}]") { editItem(target, key, -1L) },
+            LineAction("${GRAY}[${RED}x${GRAY}]") { editItem(target, key, -amount) },
         )
     }
 

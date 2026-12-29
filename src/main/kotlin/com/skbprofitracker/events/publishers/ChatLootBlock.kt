@@ -1,7 +1,8 @@
 package com.skbprofitracker.events.publishers
 
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
 import com.skbprofitracker.items.ItemTable
-import com.skbprofitracker.tracker.Activity
 import com.skbprofitracker.tracker.ActivityBucket
 import com.skbprofitracker.tracker.BucketLedger
 import com.skbprofitracker.tracker.LootLog
@@ -17,45 +18,42 @@ class ChatLootBlock(
     private val slice: String,
     private val startPattern: Regex,
     /** Called with the header line when a block starts, before any reward line is read. */
-    private val onStart: (String) -> Unit = {},
+    private val onStart: (TrackingScope, String) -> Unit = { _, _ -> },
     /**
      * Called once the block is finished. Key costs are booked here and not at [onStart],
      * because the "your key was saved" line can also arrive after the header.
      */
-    private val onClose: () -> Unit = {},
+    private val onClose: (TrackingScope, Boolean) -> Unit = { _, _ -> },
     private val skipName: (String) -> Boolean = { false },
     private val mapName: (String) -> String = { it },
 ) {
-    private var active = false
+    private var activeScope: TrackingScope? = null
     private var lastLineMs = 0L
     private var items = 0
     private val warned = mutableMapOf<String, Long>()
 
     fun onChat(text: String) {
-        if (!ActivityBucket.canBookMiningSliceLoot()) {
-            active = false
-            items = 0
-            return
-        }
+        val scope = TrackingEnvironment.captureScope ?: return
+        if (activeScope != scope || ActivityBucket.isPaused) clear()
+        if (ActivityBucket.isPaused) return
 
         val now = System.currentTimeMillis()
-        if (active && now - lastLineMs > STALE_MS) close()
+        val header = startPattern.matches(text)
+        if (activeScope != null && (header || now - lastLineMs > STALE_MS)) close(scope)
 
-        if (!active) {
-            if (startPattern.matches(text)) {
-                active = true
+        if (activeScope == null) {
+            if (header && ActivityBucket.canBookMiningSliceLoot()) {
+                activeScope = scope
                 lastLineMs = now
                 items = 0
                 Debug.log("[loot] $label block started")
-                onStart(text)
+                onStart(scope, text)
             }
             return
         }
 
-        lastLineMs = now
-
         if (ChatLootParser.isBlockEnd(text)) {
-            close()
+            close(scope)
             return
         }
         if (!ChatLootParser.isRewardLine(text)) return
@@ -72,7 +70,13 @@ class ChatLootBlock(
             return
         }
 
-        BucketLedger.addToMiningSlice(slice, entry.key, amount)
+        lastLineMs = now
+        val booked = BucketLedger.addToMiningSlice(scope, slice, entry.key, amount)
+        if (booked != null) {
+            val settlement = PickupSettlement.session(scope)
+            settlement.invalidateStash()
+            settlement.reconciliation.noteMiningReward(entry.key, booked.amount.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), now)
+        }
         LootLog.add(slice, label, name, entry.key, amount)
         items += 1
         Debug.log("[loot] $label +$amount ${entry.key}")
@@ -92,12 +96,31 @@ class ChatLootBlock(
         )
     }
 
-    private fun close() {
-        if (active) Debug.log("[loot] $label block closed with $items item lines")
-        val wasActive = active
-        active = false
+    /** A missing footer must not leak into the next world. Finish any confirmed
+     * same-scope cost once, without charging another connection or a paused session. */
+    fun onWorldChanged() {
+        val scope = activeScope
+        if (scope != null && TrackingEnvironment.canSettle(scope) && !ActivityBucket.isPaused) close(scope, closing = true)
+        else clear()
+    }
+
+    internal fun onClosing(scope: TrackingScope) {
+        if (activeScope != scope) return
+        if (TrackingEnvironment.canSettle(scope) && !ActivityBucket.isPaused) close(scope, closing = true)
+        else clear()
+    }
+
+    fun clear() {
+        activeScope = null
         items = 0
-        if (wasActive) onClose()
+    }
+
+    private fun close(scope: TrackingScope, closing: Boolean = false) {
+        val allowed = if (closing) TrackingEnvironment.canSettle(scope) else TrackingEnvironment.captureScope == scope
+        if (activeScope != scope || !allowed) return
+        Debug.log("[loot] $label block closed with $items item lines")
+        clear()
+        onClose(scope, closing)
     }
 
     private companion object {

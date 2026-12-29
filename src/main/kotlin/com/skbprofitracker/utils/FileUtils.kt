@@ -44,36 +44,6 @@ object FileUtils {
     }
     
     /**
-     * Saves data to a JSON file synchronously.
-     * @param file The file to write to
-     * @param data The data to serialize
-     * @param gson The Gson instance to use
-     * @param saveLock Lock object for synchronization
-     * @param logPrefix Prefix for log messages (e.g., "Catch sounds", "Drop sounds")
-     */
-    fun <T> saveJsonToFileSync(
-        file: File,
-        data: T,
-        gson: Gson,
-        saveLock: Any,
-        logPrefix: String
-    ) {
-        CommonUtils.runWithCatching("Failed to save $logPrefix data") {
-            synchronized(saveLock) {
-                file.parentFile?.mkdirs()
-                val json = gson.toJson(data)
-                Files.write(
-                    file.toPath(),
-                    json.toByteArray(),
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
-                    StandardOpenOption.WRITE
-                )
-            }
-        }
-    }
-
-    /**
      * Saves pre-serialized JSON text to a file synchronously.
      * @param file The file to write to
      * @param jsonText The JSON text to save
@@ -98,28 +68,6 @@ object FileUtils {
                 )
             }
         }
-    }
-
-    /**
-     * Saves data to a JSON file asynchronously.
-     * @param file The file to write to
-     * @param data The data to serialize
-     * @param gson The Gson instance to use
-     * @param executor The executor for async operation
-     * @param saveLock Lock object for synchronization
-     * @param logPrefix Prefix for log messages (e.g., "Catch sounds", "Drop sounds")
-     */
-    fun <T> saveJsonToFileAsync(
-        file: File,
-        data: T,
-        gson: Gson,
-        executor: Executor,
-        saveLock: Any,
-        logPrefix: String
-    ) {
-        CompletableFuture.runAsync({
-            saveJsonToFileSync(file, data, gson, saveLock, logPrefix)
-        }, executor)
     }
 
     /**

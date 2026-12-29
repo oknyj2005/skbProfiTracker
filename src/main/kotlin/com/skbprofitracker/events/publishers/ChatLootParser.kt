@@ -27,6 +27,7 @@ object ChatLootParser {
      */
     fun parseItemLine(text: String): Pair<String, Long>? {
         var body = text.trim()
+        if (body.startsWith("JACKPOT!") || body.startsWith("WOMP WOMP!")) return null
         if (body.isEmpty()) return null
 
         body = body.trimStart { !it.isLetterOrDigit() && it != '(' }

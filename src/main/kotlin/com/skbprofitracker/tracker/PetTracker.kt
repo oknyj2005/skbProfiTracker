@@ -18,14 +18,14 @@ import com.skbprofitracker.utils.ItemUtils
  */
 object PetTracker {
     fun init() {
-        EventBus.subscribe(PetLevelUpEvent::class) { onPetLevelUp(it) }
+        EventBus.subscribeCapture(PetLevelUpEvent::class) { onPetLevelUp(it) }
     }
 
     private fun onPetLevelUp(event: PetLevelUpEvent) {
         CommonUtils.runWithCatching("Failed to record a maxed pet") {
             val activity = ActivityBucket.bucketForPickup() ?: return@runWithCatching
             val key = ItemUtils.getMaxedPetId(event.petDisplayName, event.level)
-            BucketLedger.add(activity, key, 1)
+            BucketLedger.addPetLevelUp(activity, key)
         }
     }
 }

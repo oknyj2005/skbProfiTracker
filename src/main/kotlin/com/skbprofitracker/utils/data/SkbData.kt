@@ -1,5 +1,7 @@
 package com.skbprofitracker.utils.data
 
+import com.skbprofitracker.capture.RiftBossTier
+
 /**
  * Everything that survives a game restart.
  *
@@ -27,7 +29,14 @@ data class SkbData(
     val miningTypes: MutableMap<String, BucketData> = mutableMapOf(),
     /** Rarity colour prefix per price key, learned from the hover lore on first pickup. */
     val itemColors: MutableMap<String, String> = mutableMapOf(),
+    internal var importedBossHistoryHash: String? = null,
 ) {
+    fun clearSessions() {
+        listOf(mining, slayer, rift).forEach(BucketData::clearSession)
+        slayerTypes.values.forEach(BucketData::clearSession)
+        miningTypes.values.forEach(BucketData::clearSession)
+    }
+
     fun bucket(name: String): BucketData = when (name) {
         "mining" -> mining
         "slayer" -> slayer
@@ -65,7 +74,38 @@ data class BucketData(
     /** Same counters split by corpse type (lapis, umber, tungsten, vanguard). */
     val sessionCorpseTypes: MutableMap<String, Long> = mutableMapOf(),
     val totalCorpseTypes: MutableMap<String, Long> = mutableMapOf(),
+    val sessionRiftBossTiers: MutableMap<String, Long> = mutableMapOf(),
+    val totalRiftBossTiers: MutableMap<String, Long> = mutableMapOf(),
 ) {
     @Transient internal var sessionRevision = 0L
     @Transient internal var totalRevision = 0L
+
+    internal fun recordItem(key: String, amount: Long, inSession: Boolean) {
+        if (inSession) sessionItems.merge(key, amount, Long::plus)
+        totalItems.merge(key, amount, Long::plus)
+    }
+
+    internal fun hasSessionData(): Boolean =
+        sessionElapsedSeconds != 0L || sessionItems.isNotEmpty() || sessionCosts.isNotEmpty() ||
+            sessionCoinsSpent != 0.0 || sessionEstimatedSlayerFees != 0L || sessionBosses != 0L ||
+            sessionCorpses != 0L || sessionCorpseTypes.isNotEmpty() || sessionRiftBossTiers.isNotEmpty()
+
+    internal fun recordRiftBoss(tier: RiftBossTier) {
+        sessionBosses++
+        totalBosses++
+        sessionRiftBossTiers.merge(tier.name, 1L, Long::plus)
+        totalRiftBossTiers.merge(tier.name, 1L, Long::plus)
+    }
+
+    internal fun clearSession() {
+        sessionElapsedSeconds = 0
+        sessionItems.clear()
+        sessionCosts.clear()
+        sessionCoinsSpent = 0.0
+        sessionEstimatedSlayerFees = 0
+        sessionBosses = 0
+        sessionCorpses = 0
+        sessionCorpseTypes.clear()
+        sessionRiftBossTiers.clear()
+    }
 }

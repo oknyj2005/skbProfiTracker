@@ -13,6 +13,11 @@ internal object GlaciteTravel {
         else -> null
     }
 
+    fun isForgeArea(zone: String?): Boolean = zone?.trim()?.equals("The Forge", ignoreCase = true) == true
+
+    fun isDwarvenZonePending(world: String, zone: String): Boolean = region(world) == Region.DWARVEN_MINES &&
+        (zone.isBlank() || zone.equals("None", ignoreCase = true))
+
     fun includes(world: String, zone: String): Boolean = when (region(world)) {
         Region.DWARVEN_MINES -> zone.equals("Dwarven Base Camp", ignoreCase = true) ||
             zone.equals("Glacite Tunnels", ignoreCase = true)
@@ -28,11 +33,13 @@ internal object GlaciteTravel {
         val signalSource: String,
         private val graceMs: Long,
     ) {
-        fun arrival(world: String, now: Long): Arrival {
+        fun arrival(world: String, zone: String, now: Long): Arrival {
             if (now - departedAtMs > graceMs) return Arrival.CANCELLED
+            if (isForgeArea(zone)) return Arrival.CANCELLED
             val destination = region(world)
             return when {
                 world.isBlank() || destination == origin -> Arrival.WAITING
+                isDwarvenZonePending(world, zone) -> Arrival.WAITING
                 destination != null -> Arrival.CONFIRMED
                 else -> Arrival.CANCELLED
             }

@@ -1,7 +1,11 @@
 package com.skbprofitracker.events.publishers
 
+import com.skbprofitracker.environment.TrackingEnvironment
+import com.skbprofitracker.environment.TrackingScope
+import com.skbprofitracker.environment.TrackingScopeChanged
 import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.models.ChatEvent
+import com.skbprofitracker.events.models.WorldChangedEvent
 import com.skbprofitracker.tracker.ActivityBucket
 import com.skbprofitracker.tracker.BucketLedger
 import com.skbprofitracker.tracker.CostLedger
@@ -31,17 +35,20 @@ object CorpseLootPublisher {
         label = "corpse",
         slice = ActivityBucket.MINING_CORPSE,
         startPattern = Regex("\\s+(LAPIS|TUNGSTEN|UMBER|VANGUARD) CORPSE LOOT!.*"),
-        onStart = { header ->
+        onStart = { scope, header ->
             pendingType = CORPSE_TYPE.find(header)?.groupValues?.get(1).orEmpty()
             pendingStartMs = System.currentTimeMillis()
-            BucketLedger.addCorpseOpened(pendingType)
+            BucketLedger.addCorpseOpened(scope, pendingType)
         },
-        onClose = {
+        onClose = { scope, closing ->
             val type = pendingType
+            val openedAt = pendingStartMs
             pendingType = null
-            if (!type.isNullOrEmpty()) {
-                val keyConsumed = lastKeySavedMs < pendingStartMs - KEY_SAVED_WINDOW_MS
-                CostLedger.onCorpseOpened(type, keyConsumed)
+            pendingStartMs = 0L
+            if (!type.isNullOrEmpty() && type != "LAPIS") {
+                val saved = lastKeySavedMs >= openedAt - KEY_SAVED_WINDOW_MS
+                if (saved) lastKeySavedMs = 0L
+                CostLedger.recordCorpseKeyCost(scope, type, keyConsumed = !saved, observedAt = openedAt, allowClosing = closing)
             }
         },
         // Ice Cold I is the only book a corpse drops, and the server sometimes prints it without
@@ -53,10 +60,31 @@ object CorpseLootPublisher {
     )
 
     fun init() {
-        EventBus.subscribe(ChatEvent::class) { event ->
+        EventBus.subscribe(TrackingScopeChanged::class) {
+            block.clear()
+            pendingType = null
+            pendingStartMs = 0L
+            lastKeySavedMs = 0L
+        }
+        EventBus.subscribeCapture(ChatEvent::class) { event ->
             val text = event.unformattedText
             if (KEY_SAVED.containsMatchIn(text)) lastKeySavedMs = System.currentTimeMillis()
             block.onChat(text)
+        }
+        EventBus.subscribe(WorldChangedEvent::class) {
+            block.onWorldChanged()
+            pendingType = null
+            pendingStartMs = 0L
+            lastKeySavedMs = 0L
+        }
+    }
+
+    internal fun finish(scope: TrackingScope) {
+        block.onClosing(scope)
+        if (TrackingEnvironment.scope == scope || TrackingEnvironment.scope == null) {
+            pendingType = null
+            pendingStartMs = 0L
+            lastKeySavedMs = 0L
         }
     }
 

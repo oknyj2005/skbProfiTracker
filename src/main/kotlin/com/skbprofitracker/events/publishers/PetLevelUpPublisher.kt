@@ -4,6 +4,7 @@ import com.skbprofitracker.events.EventBus
 import com.skbprofitracker.events.models.ChatEvent
 import com.skbprofitracker.events.models.PetLevelUpEvent
 import com.skbprofitracker.utils.CommonUtils
+import com.skbprofitracker.utils.ChatUtils.getFormattedString
 import com.skbprofitracker.utils.ChatUtils.removeFormatting
 import com.skbprofitracker.utils.WorldUtils
 
@@ -14,14 +15,18 @@ object PetLevelUpPublisher {
     private val PET_WITH_MAX_LEVEL_200 = listOf("Golden Dragon", "Rose Dragon", "Jade Dragon") // Exception: Ender Dragon
 
     fun init() {
-        EventBus.subscribe(ChatEvent::class, ::onChat)
+        EventBus.subscribeCapture(ChatEvent::class, ::onChat)
     }
 
     private fun onChat(event: ChatEvent) {
+        val text = event.unformattedText
+        if (!text.startsWith("Your ") ||
+            !(text.endsWith(" leveled up to level 100!") || text.endsWith(" leveled up to level 200!"))
+        ) return
         if (!WorldUtils.isInSkyblock()) return
 
         CommonUtils.runWithCatching("Failed to handle pet level up.") {
-            val matchResult = PATTERN.matchEntire(event.formattedText) ?: return@onChat
+            val matchResult = PATTERN.matchEntire(event.message.getFormattedString()) ?: return@onChat
             val petDisplayName = matchResult.groupValues[1]
             if (petDisplayName.isNullOrBlank()) return@onChat
    

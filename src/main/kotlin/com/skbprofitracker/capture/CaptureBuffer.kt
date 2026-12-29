@@ -3,45 +3,47 @@ package com.skbprofitracker.capture
 /**
  * In-flight bookkeeping for the inventory scanner.
  *
- * Two kinds of uncertainty live here:
- *  - **holds**: an increase seen while a menu is open may be a menu handing a stack back, so it is
- *    parked until either a shrinking container explains it or [pendingIncreaseMs] passes.
- *  - **removals**: a decrease may cancel a later increase of the same item (drop and pick up, or
- *    compactor turning 160 ore into one block), so it is remembered for [removalCreditMs].
- *
  * The clock is passed in on every call so the expiry rules can be replayed with fake time.
  */
 class CaptureBuffer(
     private val pendingIncreaseMs: Long = 1_000L,
     private val removalCreditMs: Long = 10_000L,
-    private val returnTtlMs: Long = 600_000L,
     private val compactionPoolTtlMs: Long = 600_000L,
 ) {
-    private class Bucket(var amount: Int, var atMs: Long)
+    private class Bucket(var amount: Int, var atMs: Long, val compactionOnly: Boolean = false)
 
-    private val holds = HashMap<String, Bucket>()
-    private val removals = HashMap<String, Bucket>()
-    private val skipped = HashMap<String, Int>()
-    private val pendingWithdrawals = HashMap<String, Bucket>()
+    private val removals = HashMap<String, ArrayDeque<Bucket>>()
+    private val skipped = HashMap<String, Bucket>()
+    // A removal-only report has two possible destinations. Spend its quantity once.
+    private class Withdrawal(val raw: String, var amount: Int, val at: Long, var pool: String? = null, var ttl: Long = CONVERSION_MS)
+    private val pendingWithdrawals = ArrayDeque<Withdrawal>()
 
-    /** Stacks the player pulled out of a sack. They usually go back in a minute later, and that
-     *  `[Sacks] +N` delta must not count as fresh loot. */
-    private val returns = HashMap<String, Bucket>()
+    fun notePossibleConversion(pool: String, raw: String, amount: Int, now: Long, confirmed: Boolean = false) {
+        // Attach the alternative explanation to the same balance as the withdrawal.
+        val latest = pendingWithdrawals.lastOrNull()
+        val entry = if (latest != null && latest.raw == raw && latest.amount == amount && latest.pool == null &&
+            latest.at == now) latest else Withdrawal(raw, amount, now).also(pendingWithdrawals::addLast)
+        entry.pool = pool
+        if (confirmed) entry.ttl = compactionPoolTtlMs
+    }
+
+    fun pooledInputs(key: String, now: Long): Long {
+        purgeCompactionInputs(now)
+        return (compactionInputs[key]?.amount ?: 0).toLong() +
+            pendingWithdrawals.sumOf { if (it.pool == key && now - it.at in 0..it.ttl) it.amount.toLong() else 0L }
+    }
 
     /** Raw units the compactor ate in an earlier `[Sacks]` line. The product may only be
      *  reported in a later line, and by then the material was already credited. */
     private val compactionInputs = HashMap<String, Bucket>()
 
-    val holdCount: Int get() = holds.size
     val removalCount: Int get() = removals.size
     val compactionInputCount: Int get() = compactionInputs.size
 
     fun clear() {
-        holds.clear()
         removals.clear()
         skipped.clear()
         pendingWithdrawals.clear()
-        returns.clear()
         compactionInputs.clear()
     }
 
@@ -70,7 +72,26 @@ class CaptureBuffer(
         val required = products.toLong() * ratio
         val direct = minOf(removed.coerceAtLeast(0).toLong(), required).toInt()
         val remaining = (required - direct).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val pooled = if (remaining > 0) takeCompactionInput(key, remaining, now, ratio, direct) else 0
+        val pooled = if (remaining > 0) takeCompactionInput(key, remaining, now) else 0
+        val used = if (remaining > pooled) takeWithdrawal(remaining - pooled, now, key, null) else 0
+        return compaction(products, ratio, direct, pooled + used)
+    }
+
+    fun reconcileInventoryCompaction(
+        parent: String,
+        products: Int,
+        ratio: Int,
+        observedDecrease: Int,
+        now: Long,
+    ): SackCompaction {
+        if (products <= 0 || ratio <= 0) return SackCompaction(products, 0, 0, 0)
+        // Limit partial compensation to adjacent scans. Older removals still require a whole stack.
+        val capacity = (products.toLong() * ratio).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val used = takeRemoval(parent, capacity, now, recentOnly = true)
+        return compaction(products, ratio, used, 0)
+    }
+
+    private fun compaction(products: Int, ratio: Int, direct: Int, pooled: Int): SackCompaction {
         val matched = direct.toLong() + pooled
         if (matched == 0L) return SackCompaction(products, 0, 0, 0)
 
@@ -110,79 +131,54 @@ class CaptureBuffer(
         compactionInputs.entries.removeIf { now - it.value.atMs > compactionPoolTtlMs }
     }
 
-    // ---- holds ---------------------------------------------------------------------------
-
-    fun hold(key: String, amount: Int, now: Long) {
-        val existing = holds[key]
-        if (existing == null) {
-            holds[key] = Bucket(amount, now)
-        } else {
-            existing.amount += amount
-            existing.atMs = now
-        }
-    }
-
-    /** Gives older held increases first claim on this scan's container decrease. */
-    fun remainingContainerDecrease(key: String, decrease: Int): Int =
-        if (decrease > 0) decrease - cancelHold(key, decrease) else 0
-
-    /** A withdrawal cancels a held pickup for the same key; returns how much was cancelled. */
-    fun cancelHold(key: String, amount: Int): Int {
-        val existing = holds[key] ?: return 0
-        val cancelled = minOf(existing.amount, amount)
-        existing.amount -= cancelled
-        if (existing.amount <= 0) holds.remove(key)
-        return cancelled
-    }
-
-    /** Removes and returns every hold that outlived [pendingIncreaseMs]. */
-    fun dueHolds(now: Long): List<Pair<String, Int>> {
-        if (holds.isEmpty()) return emptyList()
-        val due = holds.entries.filter { now - it.value.atMs >= pendingIncreaseMs }
-        return due.map { entry ->
-            holds.remove(entry.key)
-            entry.key to entry.value.amount
-        }
-    }
-
     // ---- removals ------------------------------------------------------------------------
 
-    fun addRemoval(key: String, amount: Int, now: Long) {
-        val existing = removals[key]
-        if (existing == null || now - existing.atMs > removalCreditMs) {
-            removals[key] = Bucket(amount, now)
-        } else {
-            existing.amount += amount
-            existing.atMs = now
-        }
+    @JvmOverloads
+    fun addRemoval(key: String, amount: Int, now: Long, compactionOnly: Boolean = false) {
+        if (amount <= 0) return
+        val queue = removals.getOrPut(key) { ArrayDeque() }
+        // A gain may still be awaiting a late stash receipt when another removal arrives.
+        while (queue.isNotEmpty() && now - queue.first().atMs > removalCreditMs + pendingIncreaseMs) queue.removeFirst()
+        queue.addLast(Bucket(amount, now, compactionOnly))
     }
 
-    private fun takeRemoval(key: String, upTo: Int, now: Long): Int {
-        val existing = removals[key] ?: return 0
-        if (now - existing.atMs > removalCreditMs) {
+    private fun takeRemoval(key: String, upTo: Int, now: Long, unitSize: Int = 1, recentOnly: Boolean = false): Int {
+        val queue = removals[key] ?: return 0
+        while (queue.isNotEmpty() && now - queue.first().atMs > removalCreditMs) queue.removeFirst()
+        if (queue.isEmpty()) {
             removals.remove(key)
             return 0
         }
-        val consumed = minOf(existing.amount, upTo)
-        existing.amount -= consumed
-        if (existing.amount <= 0) removals.remove(key)
-        return consumed
-    }
-
-    private fun takeRemovalIfEnough(key: String, needed: Long, now: Long): Boolean {
-        val existing = removals[key] ?: return false
-        if (now - existing.atMs > removalCreditMs) {
-            removals.remove(key)
-            return false
+        // Older input can explain complete products only. Leave any fraction in the queue.
+        var limit = upTo
+        if (unitSize > 1) {
+            var available = 0L
+            for (entry in queue) {
+                if (entry.atMs > now) break
+                if (!entry.compactionOnly) available += entry.amount
+                if (available >= upTo) break
+            }
+            limit = minOf(available, upTo.toLong()).toInt() / unitSize * unitSize
+            if (limit == 0) return 0
         }
-        if (existing.amount < needed) return false
-        existing.amount -= needed.toInt()
-        if (existing.amount <= 0) removals.remove(key)
-        return true
+        var left = limit
+        val entries = queue.iterator()
+        while (left > 0 && entries.hasNext()) {
+            val entry = entries.next()
+            if (entry.atMs > now) break
+            if (entry.compactionOnly && !recentOnly) continue
+            if (recentOnly && now - entry.atMs > 400L) continue
+            val used = minOf(entry.amount, left)
+            entry.amount -= used
+            left -= used
+            if (entry.amount == 0) entries.remove()
+        }
+        if (queue.isEmpty()) removals.remove(key)
+        return limit - left
     }
 
     /**
-     * How much of [amount] is explained by earlier removals. [compaction] maps a compacted item to
+     * How much of [amount] remains after accounting for earlier removals. [compaction] maps a compacted item to
      * its parent and ratio (`Enchanted Mithril -> Mithril to 160`) so a whole block can be
      * explained by the stack that was consumed to make it.
      */
@@ -197,68 +193,59 @@ class CaptureBuffer(
 
         val (parentKey, ratio) = compaction(key) ?: return remaining
         if (ratio <= 0) return remaining
-        val needed = ratio.toLong() * remaining
-        return if (takeRemovalIfEnough(parentKey, needed, now)) 0 else remaining
+        val needed = (ratio.toLong() * remaining).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        return remaining - takeRemoval(parentKey, needed, now, unitSize = ratio) / ratio
     }
 
     // ---- withdrawals ignored while the sacks screen was open -------------------------------
 
-    fun noteSkipped(key: String, amount: Int) {
-        skipped[key] = (skipped[key] ?: 0) + amount
-    }
-
-    /** Remembers that [amount] of [key] left a sack and may come back. */
-    fun noteReturn(key: String, amount: Int, now: Long) {
-        val existing = returns[key]
-        if (existing == null || now - existing.atMs > returnTtlMs) {
-            returns[key] = Bucket(amount, now)
-        } else {
-            existing.amount += amount
-            existing.atMs = now
-        }
-    }
-
-    /** How much of [requested] was already taken out of a sack earlier. */
-    fun takeReturn(key: String, requested: Int, now: Long): Int {
-        val existing = returns[key] ?: return 0
-        if (now - existing.atMs > returnTtlMs) {
-            returns.remove(key)
-            return 0
-        }
-        val used = minOf(existing.amount, requested)
-        if (existing.amount == used) returns.remove(key) else existing.amount -= used
-        return used
+    fun noteSkipped(key: String, amount: Int, now: Long) {
+        val existing = skipped[key]?.takeIf { now - it.atMs <= SKIPPED_TTL_MS }
+        skipped[key] = Bucket((existing?.amount ?: 0) + amount, now)
     }
 
     /** Consumes the earlier `[Sacks] -` bookkeeping; returns how much of [amount] it explains. */
-    fun takeSkipped(key: String, amount: Int): Int {
+    fun takeSkipped(key: String, amount: Int, now: Long): Int {
         val existing = skipped[key] ?: return 0
-        val consumed = minOf(existing, amount)
-        if (existing == consumed) skipped.remove(key) else skipped[key] = existing - consumed
+        if (now - existing.atMs > SKIPPED_TTL_MS) {
+            skipped.remove(key)
+            return 0
+        }
+        val consumed = minOf(existing.amount, amount)
+        existing.amount -= consumed
+        if (existing.amount == 0) skipped.remove(key)
         return consumed
     }
 
     /** A signed withdrawal can reach the client a scan before its inventory increase. */
     fun notePendingWithdrawal(key: String, amount: Int, now: Long) {
         if (amount <= 0) return
-        pendingWithdrawals.entries.removeIf { now - it.value.atMs > LATE_WITHDRAWAL_MS }
-        val existing = pendingWithdrawals[key]
-        if (existing == null) pendingWithdrawals[key] = Bucket(amount, now) else existing.amount += amount
+        pendingWithdrawals.removeAll { now - it.at > it.ttl }
+        pendingWithdrawals.addLast(Withdrawal(key, amount, now))
     }
 
-    fun takePendingWithdrawal(key: String, amount: Int, now: Long): Int {
-        val existing = pendingWithdrawals[key] ?: return 0
-        if (now - existing.atMs > LATE_WITHDRAWAL_MS) {
-            pendingWithdrawals.remove(key)
-            return 0
+    fun takePendingWithdrawal(key: String, amount: Int, now: Long) = takeWithdrawal(amount, now, null, key)
+
+    private fun takeWithdrawal(amount: Int, now: Long, pool: String?, raw: String?): Int {
+        var left = amount
+        val entries = pendingWithdrawals.iterator()
+        while (left > 0 && entries.hasNext()) {
+            val entry = entries.next()
+            val age = now - entry.at
+            if (pool != null) {
+                if (entry.pool != pool || age !in 0..entry.ttl) continue
+            } else if (entry.raw != raw || age !in -600L..LATE_WITHDRAWAL_MS) continue
+            val used = minOf(left, entry.amount)
+            left -= used
+            entry.amount -= used
+            if (entry.amount == 0) entries.remove()
         }
-        val taken = minOf(existing.amount, amount)
-        existing.amount -= taken
-        if (existing.amount == 0) pendingWithdrawals.remove(key)
-        return taken
+        return amount - left
     }
 
     private companion object {
+        const val CONVERSION_MS = 15_000L
         const val LATE_WITHDRAWAL_MS = 1_500L
+        const val SKIPPED_TTL_MS = 60_000L
     }
 }

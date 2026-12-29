@@ -3,9 +3,6 @@ package com.skbprofitracker.utils
 import com.skbprofitracker.SkbMod
 import com.skbprofitracker.utils.enums.ColorCodes.*
 import com.skbprofitracker.utils.enums.FormattingCodes.*
-import com.skbprofitracker.events.EventBus
-import com.skbprofitracker.events.models.ClientTickEvent
-import com.skbprofitracker.events.models.WorldChangedEvent
 import net.minecraft.client.gui.components.ChatComponent
 import net.minecraft.network.chat.Style
 import net.minecraft.network.chat.TextColor
@@ -30,43 +27,6 @@ object ChatUtils {
         .append(ColorUtils.buildGradientTextComponent(SkbMod.MOD_NAME, MOD_NAME_COLORS))
         .append(Component.literal("${GRAY}]"))
 
-    private enum class ChatType { ALL_CHAT, PARTY_CHAT }
-
-    private data class QueuedChatMessage(val chatType: ChatType, val message: String)
-
-    private val messageQueue = ArrayDeque<QueuedChatMessage>()
-    private var lastSendTime = null as Long?
-    private const val COOLDOWN_MS = 1000L
-
-    fun init() {
-        EventBus.subscribe(ClientTickEvent::class, ::onClientTick)
-        EventBus.subscribe(WorldChangedEvent::class, ::onWorldChanged)
-    }
-
-    private fun onClientTick(@Suppress("UNUSED_PARAMETER") event: ClientTickEvent) {
-        processQueue()
-    }
-
-    private fun onWorldChanged(@Suppress("UNUSED_PARAMETER") event: WorldChangedEvent) {
-        messageQueue.clear()
-    }
-
-    private fun processQueue() {
-        if (!WorldUtils.isInSkyblock()) return
-        
-        val next = messageQueue.firstOrNull() ?: return
-        val now = System.currentTimeMillis()
-
-        if (lastSendTime == null || now - lastSendTime!! >= COOLDOWN_MS) {
-            messageQueue.removeFirst()
-            lastSendTime = now
-            when (next.chatType) {
-                ChatType.ALL_CHAT -> sendAllChatImmediate(next.message)
-                ChatType.PARTY_CHAT -> sendPartyChatImmediate(next.message)
-            }
-        }
-    }
-
     /*
      * Sends a message to the local chat. It is visible to the player only.
      * @param message The message to send.
@@ -84,33 +44,6 @@ object ChatUtils {
    
     private fun addLocalChatMessage(message: Component) {
         SkbMod.mc.addClientChatMessageCompat(message)
-    }
-
-    /**
-     * Queues a message to be sent to All chat. Messages are sent with 1 second cooldown
-     * between them to avoid Hypixel's "You're sending messages too fast" rejection.
-     */
-    fun sendAllChat(message: String) {
-        if (message.isNullOrEmpty()) return
-        messageQueue.add(QueuedChatMessage(ChatType.ALL_CHAT, message.removeFormatting()))
-    }
-
-    /**
-     * Queues a message to be sent to Party chat. Messages are sent with 1 second cooldown
-     * between them to avoid Hypixel's "You're sending messages too fast" rejection.
-     */
-    fun sendPartyChat(message: String) {
-        if (message.isNullOrEmpty()) return
-        val unformatted = message.removeFormatting()
-        messageQueue.add(QueuedChatMessage(ChatType.PARTY_CHAT, unformatted))
-    }
-
-    private fun sendAllChatImmediate(message: String) {
-        SkbMod.mc.player?.connection?.sendCommand("ac $message")
-    }
-
-    private fun sendPartyChatImmediate(message: String) {
-        SkbMod.mc.player?.connection?.sendCommand("pchat $message")
     }
 
     fun command(command: String) {
@@ -198,7 +131,7 @@ object ChatUtils {
      */
     private fun Style.getFormatting() = buildString {
         val color = this@getFormatting.color
-        if (color != null) append("§").append(getColorChar(color))
+        color?.let(::getColorChar)?.let { append("§").append(it) }
 
         val formatting = when {
             this@getFormatting.isBold -> BOLD.code
@@ -253,7 +186,7 @@ object ChatUtils {
 
         val chatWidth = ChatComponent.getWidth(mc.options.chatWidth().get())
 
-        val characterWidth = textRenderer.width(Component.literal(character))
+        val characterWidth = textRenderer.width(character)
         val characterCount = if (characterWidth > 0) (chatWidth / characterWidth).coerceAtLeast(1).coerceAtMost(200) else 50
 
         return character.repeat(characterCount)
